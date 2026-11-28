@@ -10,7 +10,12 @@ import requests
 from odoo import api, fields, models
 from odoo.exceptions import UserError, ValidationError
 
+from .enablebanking_application import NUMBER
+
 _logger = logging.getLogger(__name__)
+
+#: What every transaction of a page must carry: its amount, the direction of the money (it is the sign of the amount) and its status; the reference calls them required. The dates, the reference and the parties are not named: the reference lets a transaction leave them out.
+TRANSACTION_FIELDS = {"transaction_amount.amount": NUMBER, "credit_debit_indicator": str, "status": str}
 
 # The API takes a window by the booking date of a line, and a line is dated by its value date when that is later. For a window
 # to find every line it takes, the value date counts up to this long after the booking and a pull reaches this far back before
@@ -153,7 +158,18 @@ class OnlineBankStatementProviderEnablebanking(models.Model):
                     journal=self.journal_id.display_name,
                 )
             )
-        return candidates[0]["uid"]
+        uid = candidates[0].get("uid")
+        if not isinstance(uid, str) or not uid:
+            # The reference lets an account come without a uid ("it can be not set when it is known that it cannot be read"): such an account is not read, and the person is told so, not shown a crash.
+            raise UserError(
+                self.env._(
+                    "The bank gave the account %(iban)s of the journal %(journal)s without a uid, the id its transactions are asked by: "
+                    "this account cannot be read. Check the accounts of the consent and re-authenticate.",
+                    iban=own_iban or "-",
+                    journal=self.journal_id.display_name,
+                )
+            )
+        return uid
 
     def _enablebanking_obtain_statement_data(self, date_since, date_until):
         """
@@ -237,7 +253,7 @@ class OnlineBankStatementProviderEnablebanking(models.Model):
             raise ValidationError(application._enablebanking_error_text(answer))
         request_name = "GET /accounts/{uid}/transactions"
         page = application._enablebanking_body(answer, request_name)
-        transactions = application._enablebanking_member(page, "transactions", list, request_name)
+        transactions = application._enablebanking_member(page, "transactions", list, request_name, fields=TRANSACTION_FIELDS)
         _logger.info(f"Found {len(transactions)} transactions")
         if page.get("continuation_key"):
             _logger.info("Fetching the next page of transactions")
@@ -250,7 +266,7 @@ class OnlineBankStatementProviderEnablebanking(models.Model):
         skipped_zero = []
         lines = []
         for transaction in raw_transactions:
-            if transaction.get("status") not in (None, "BOOK"):
+            if transaction["status"] != "BOOK":
                 # Pending lines have no stable reference and may change; they come when the bank has booked them.
                 continue
             if Decimal(str(transaction["transaction_amount"]["amount"])) == 0:

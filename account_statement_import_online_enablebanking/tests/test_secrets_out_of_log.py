@@ -127,7 +127,7 @@ class TestSecretsOutOfLog(EnableBankingCase):
         return send, sent
 
     def test_opening_a_session_sends_the_code_to_the_bank_and_logs_only_that_a_session_came(self):
-        send, sent = self.send_answering(answer(200, {"session_id": SESSION_ID, "accounts": [account("uid-1", iban=SECRET_IBAN)]}))
+        send, sent = self.send_answering(answer(200, {"session_id": SESSION_ID, "access": {"valid_until": "2099-01-01T00:00:00.000000Z"}, "accounts": [account("uid-1", iban=SECRET_IBAN)]}))
         with self.assertLogs(LOGGER, level="DEBUG") as logs:
             session = self.application._enablebanking_open_session(AUTH_CODE, {"Authorization": "Bearer test"}, send=send)
         text = self.logged(logs)

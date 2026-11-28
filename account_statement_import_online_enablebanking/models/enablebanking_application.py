@@ -13,6 +13,16 @@ from odoo.exceptions import AccessError, UserError, ValidationError
 
 _logger = logging.getLogger(__name__)
 
+#: Kinds of a member that are no Python type: a list of texts, and a text or a number (the amount of a transaction is a text in the API reference).
+TEXTS = "texts"
+NUMBER = "number"
+
+#: What every bank of a list must carry for the places that read it: its name and its country (the reference calls both required). The BIC is not named: a bank may give none.
+ASPSP_FIELDS = {"name": str, "country": str}
+
+#: What every account of a session must carry: its currency (the reference calls it required, and the journal of the account is told by it). The IBAN, the uid and the name are not named: the reference lets an account leave them out.
+ACCOUNT_FIELDS = {"currency": str}
+
 
 class EnablebankingApplication(models.Model):
     _name = "enablebanking.application"
@@ -218,7 +228,7 @@ class EnablebankingApplication(models.Model):
             "GET /aspsps",
         )
 
-        aspsps = self._enablebanking_member(r, "aspsps", list, "GET /aspsps")
+        aspsps = self._enablebanking_member(r, "aspsps", list, "GET /aspsps", fields=ASPSP_FIELDS)
         # Banks of one group may share a BIC (the FAQ of Enable Banking says so): one match is a choice, none or several
         # are a refusal, and the bank chosen earlier is neither kept nor replaced behind the owner's back.
         bic = bic.strip().upper()
@@ -261,8 +271,9 @@ class EnablebankingApplication(models.Model):
         if r.status_code != 200:
             raise ValidationError(self._enablebanking_error_text(r))
         app = self._enablebanking_body(r, "GET /application")
+        self._enablebanking_fields(app, {"active": bool, "redirect_urls": TEXTS}, "GET /application")
 
-        if not app.get("active"):
+        if not app["active"]:
             raise ValidationError(
                 self.env._(
                     "This application is not yet activated. "
@@ -270,7 +281,7 @@ class EnablebankingApplication(models.Model):
                 )
             )
 
-        if self.redirect_url not in app.get("redirect_urls", []):
+        if self.redirect_url not in app["redirect_urls"]:
             raise ValidationError(
                 self.env._(
                     "Redirect URL is not registered with your application. \n"
@@ -354,8 +365,8 @@ class EnablebankingApplication(models.Model):
         )
         if r.status_code != 200:
             raise ValidationError(self._enablebanking_error_text(r))
-        listed = self._enablebanking_member(self._enablebanking_body(r, "GET /aspsps"), "aspsps", list, "GET /aspsps")
-        named = [aspsp for aspsp in listed if aspsp.get("name") == self.aspsp_name]
+        listed = self._enablebanking_member(self._enablebanking_body(r, "GET /aspsps"), "aspsps", list, "GET /aspsps", fields=ASPSP_FIELDS)
+        named = [aspsp for aspsp in listed if aspsp["name"] == self.aspsp_name]
         if len(named) > 1:
             raise UserError(
                 self.env._(
@@ -366,16 +377,17 @@ class EnablebankingApplication(models.Model):
                     country=self.aspsp_country.code,
                 )
             )
-        if named and named[0].get("maximum_consent_validity"):
-            return timedelta(seconds=named[0]["maximum_consent_validity"]) - timedelta(hours=1)
-        raise UserError(
-            self.env._(
-                "The bank %(bank)s is not in the list of banks of Enable Banking for %(country)s (or gives no maximum consent validity): "
-                "get the ASPSP info again.",
-                bank=self.aspsp_name,
-                country=self.aspsp_country.code,
+        if not named:
+            raise UserError(
+                self.env._(
+                    "The bank %(bank)s is not in the list of banks of Enable Banking for %(country)s: get the ASPSP info again.",
+                    bank=self.aspsp_name,
+                    country=self.aspsp_country.code,
+                )
             )
-        )
+        # The term is read from the one entry that names the bank: an entry that gives none is an answer this module cannot read, not a bank that is missing.
+        self._enablebanking_fields(named[0], {"maximum_consent_validity": int}, "GET /aspsps", "aspsps")
+        return timedelta(seconds=named[0]["maximum_consent_validity"]) - timedelta(hours=1)
 
     def _enablebanking_authorize(self):
         """
@@ -443,7 +455,9 @@ class EnablebankingApplication(models.Model):
             _logger.info("Enable Banking %s: the bank refused the code of the consent, status %s", self.application_id, r.status_code)
             raise ValidationError(self._enablebanking_error_text(r))
         session = self._enablebanking_body(r, "POST /sessions")
-        accounts = self._enablebanking_member(session, "accounts", list, "POST /sessions")
+        # The end of the consent is read from the session whenever the application is shown: a session that names none is no consent that has ended, it is an answer this module cannot read.
+        self._enablebanking_fields(session, {"access.valid_until": str}, "POST /sessions")
+        accounts = self._enablebanking_member(session, "accounts", list, "POST /sessions", fields=ACCOUNT_FIELDS)
         _logger.info(
             "Enable Banking %s: a new session with %s account(s) has been created",
             self.application_id,
@@ -470,28 +484,71 @@ class EnablebankingApplication(models.Model):
         return body
 
     @api.model
-    def _enablebanking_member(self, body, member, kind, request_name):
+    def _enablebanking_member(self, body, member, kind, request_name, fields=None):
         """The member of the body of an answer that a place needs, in the kind it needs: a `list` of objects, or a text that is not empty.
 
         A member that is missing and a member of another kind are a refusal in words, not an empty one: a bank that lists no bank and an answer that has no list of banks are not the same answer.
+        `fields` is what every entry of a list must carry for the place that reads it (see `_enablebanking_fields`): an entry that lacks one is the same refusal, because a place that finds nothing by a member
+        the entry does not have would tell "the bank is not in the list" of an answer that never said so.
         """
         value = body.get(member)
         if kind is list:
             readable = isinstance(value, list) and all(isinstance(entry, dict) for entry in value)
         else:
-            readable = isinstance(value, kind) and bool(value)
+            readable = self._enablebanking_of_kind(value, kind)
         if not readable:
             raise ValidationError(self._enablebanking_unreadable(request_name, member))
+        if kind is list:
+            for entry in value:
+                self._enablebanking_fields(entry, fields, request_name, member)
         return value
 
     @api.model
-    def _enablebanking_unreadable(self, request_name, member=None):
-        if member:
+    def _enablebanking_fields(self, entry, fields, request_name, member=None):
+        """What an entry (an object of the answer, or one entry of a list) must carry: `fields` maps a name to its kind, a name that holds a dot (`access.valid_until`) goes into the object it names.
+
+        Only what the place reads and the API reference calls required is named: a member the reference lets an entry leave out (the BIC of a bank, the IBAN, the uid and the name of an account, the dates of a transaction)
+        is never named here, and an entry without it is a good entry. An entry that lacks a member that is named is a refusal in words that names the member, never a thing the place reads as nothing.
+        """
+        for path, kind in (fields or {}).items():
+            value = entry
+            for step in path.split("."):
+                value = value.get(step) if isinstance(value, dict) else None
+            if not self._enablebanking_of_kind(value, kind):
+                raise ValidationError(self._enablebanking_unreadable(request_name, member, path))
+        return entry
+
+    @staticmethod
+    def _enablebanking_of_kind(value, kind):
+        """Whether a member is of the kind a place needs: `str` a text that is not blank, `bool` yes or no, `list` or `dict` as they are, `int` a whole number above zero (seconds), `TEXTS` a list of texts, `NUMBER` a text or a number."""
+        if kind is bool or kind is list or kind is dict:
+            return isinstance(value, kind)
+        if kind is int:
+            return isinstance(value, int) and not isinstance(value, bool) and value > 0
+        if kind is str:
+            return isinstance(value, str) and bool(value.strip())
+        if kind == TEXTS:
+            return isinstance(value, list) and all(isinstance(entry, str) for entry in value)
+        if kind == NUMBER:
+            return not isinstance(value, bool) and ((isinstance(value, str) and bool(value.strip())) or isinstance(value, (int, float)))
+        raise ValueError(f"no such kind of a member: {kind!r}")
+
+    @api.model
+    def _enablebanking_unreadable(self, request_name, member=None, field=None):
+        if member and field:
+            return self.env._(
+                "Enable Banking answered %(request)s with something this module cannot read: an entry of '%(member)s' has no usable '%(field)s', "
+                "so nothing was taken from it; asking again later is safe.",
+                request=request_name,
+                member=member,
+                field=field,
+            )
+        if member or field:
             return self.env._(
                 "Enable Banking answered %(request)s with something this module cannot read: there is no usable '%(member)s' in it, "
                 "so nothing was taken from it; asking again later is safe.",
                 request=request_name,
-                member=member,
+                member=member or field,
             )
         return self.env._(
             "Enable Banking answered %(request)s with something this module cannot read: it is no JSON object, "
