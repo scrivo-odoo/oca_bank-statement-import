@@ -218,7 +218,7 @@ class EnablebankingApplication(models.Model):
             "GET /aspsps",
         )
 
-        aspsps = r.get("aspsps", [])
+        aspsps = self._enablebanking_member(r, "aspsps", list, "GET /aspsps")
         # Banks of one group may share a BIC (the FAQ of Enable Banking says so): one match is a choice, none or several
         # are a refusal, and the bank chosen earlier is neither kept nor replaced behind the owner's back.
         bic = bic.strip().upper()
@@ -354,7 +354,8 @@ class EnablebankingApplication(models.Model):
         )
         if r.status_code != 200:
             raise ValidationError(self._enablebanking_error_text(r))
-        named = [aspsp for aspsp in r.json().get("aspsps", []) if aspsp.get("name") == self.aspsp_name]
+        listed = self._enablebanking_member(self._enablebanking_body(r, "GET /aspsps"), "aspsps", list, "GET /aspsps")
+        named = [aspsp for aspsp in listed if aspsp.get("name") == self.aspsp_name]
         if len(named) > 1:
             raise UserError(
                 self.env._(
@@ -405,10 +406,12 @@ class EnablebankingApplication(models.Model):
         )
         if r.status_code != 200:
             raise ValidationError(self._enablebanking_error_text(r))
+        # The address is read first: a consent that gave no address is not started, and no state is kept for it.
+        url = self._enablebanking_member(self._enablebanking_body(r, "POST /auth"), "url", str, "POST /auth")
         self._enablebanking_remember_state(enablebanking_state)
         return {
             "type": "ir.actions.act_url",
-            "url": r.json()["url"],
+            "url": url,
             "target": "self",
         }
 
@@ -440,18 +443,61 @@ class EnablebankingApplication(models.Model):
             _logger.info("Enable Banking %s: the bank refused the code of the consent, status %s", self.application_id, r.status_code)
             raise ValidationError(self._enablebanking_error_text(r))
         session = self._enablebanking_body(r, "POST /sessions")
+        accounts = self._enablebanking_member(session, "accounts", list, "POST /sessions")
         _logger.info(
             "Enable Banking %s: a new session with %s account(s) has been created",
             self.application_id,
-            len(session.get("accounts") or []),
+            len(accounts),
         )
         return session
 
     @api.model
     def _enablebanking_body(self, answer, request_name):
-        """The parsed body of an answer of the API; the log says that it came and its status, never what it holds."""
+        """The body of an answer of the API as an object: the one door through which this module reads what the bank said.
+
+        The log says that it came and its status, never what it holds. An answer that is not a 200 is the refusal the bank gave; an answer that is no JSON, or is JSON and no object, is a refusal in
+        words. None of them is read as an empty answer: "the bank gave nothing" and "the bank gave something this module cannot read" are two different things for the person.
+        """
         _logger.debug("Enable Banking %s: status %s", request_name, answer.status_code)
-        return answer.json()
+        if answer.status_code != 200:
+            raise ValidationError(self._enablebanking_error_text(answer))
+        try:
+            body = answer.json()
+        except ValueError as error:
+            raise ValidationError(self._enablebanking_unreadable(request_name)) from error
+        if not isinstance(body, dict):
+            raise ValidationError(self._enablebanking_unreadable(request_name))
+        return body
+
+    @api.model
+    def _enablebanking_member(self, body, member, kind, request_name):
+        """The member of the body of an answer that a place needs, in the kind it needs: a `list` of objects, or a text that is not empty.
+
+        A member that is missing and a member of another kind are a refusal in words, not an empty one: a bank that lists no bank and an answer that has no list of banks are not the same answer.
+        """
+        value = body.get(member)
+        if kind is list:
+            readable = isinstance(value, list) and all(isinstance(entry, dict) for entry in value)
+        else:
+            readable = isinstance(value, kind) and bool(value)
+        if not readable:
+            raise ValidationError(self._enablebanking_unreadable(request_name, member))
+        return value
+
+    @api.model
+    def _enablebanking_unreadable(self, request_name, member=None):
+        if member:
+            return self.env._(
+                "Enable Banking answered %(request)s with something this module cannot read: there is no usable '%(member)s' in it, "
+                "so nothing was taken from it; asking again later is safe.",
+                request=request_name,
+                member=member,
+            )
+        return self.env._(
+            "Enable Banking answered %(request)s with something this module cannot read: it is no JSON object, "
+            "so nothing was taken from it; asking again later is safe.",
+            request=request_name,
+        )
 
     @api.model
     def _enablebanking_error_text(self, answer):

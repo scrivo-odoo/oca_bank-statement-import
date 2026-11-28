@@ -235,8 +235,10 @@ class OnlineBankStatementProviderEnablebanking(models.Model):
             )
         if answer.status_code != 200:
             raise ValidationError(application._enablebanking_error_text(answer))
-        page = answer.json()
-        _logger.info(f"Found {len(page['transactions'])} transactions")
+        request_name = "GET /accounts/{uid}/transactions"
+        page = application._enablebanking_body(answer, request_name)
+        transactions = application._enablebanking_member(page, "transactions", list, request_name)
+        _logger.info(f"Found {len(transactions)} transactions")
         if page.get("continuation_key"):
             _logger.info("Fetching the next page of transactions")
         return page
