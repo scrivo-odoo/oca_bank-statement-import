@@ -1,0 +1,233 @@
+# Copyright 2026 Konstantins Deruks
+# License AGPL-3.0 or later (https://www.gnu.org/licenses/agpl).
+"""What the bank answered is read as it is, or refused in words; it is never read as nothing.
+
+The class: an answer of the API that is not what its reference says (a body that is no JSON object, has no member where
+the member is, or holds one of another kind) was read as an empty list, a missing key or a crash, and the person was told
+"the bank is not in the list", "no accounts" or nothing at all. Five places read the body of an answer: the lookup of a bank
+by its BIC, the longest consent a bank allows, the start of an authorization, the session the bank gives for a code, and a
+page of transactions. Each is held by a pair: an answer that really holds nothing is read as nothing, and an answer that is
+no answer of the API is a refusal that names the request.
+
+The second half of the class (an entry of a list that lacks what its reader needs): a list whose entry has no member the place
+reads is no list the place can read from, and the place must not take the missing member for a fact about the world ("the bank is not in the list", "the
+consent has no end", "the application is not active"). The members a place needs are the ones the API reference calls required
+and that the place really reads; a member the reference allows to be absent (the BIC of a bank, the IBAN, the uid and the name of an
+account, the dates and the reference of a transaction) is no reason to refuse an entry, and the pairs of the tests say so.
+"""
+from types import SimpleNamespace
+from unittest import mock
+
+from odoo.exceptions import UserError, ValidationError
+from odoo.tests import tagged
+
+from .test_enablebanking import OWN_IBAN, EnableBankingCase, account, line
+
+ACCESS = {"valid_until": "2099-01-01T00:00:00.000000Z"}
+"""What a session of the API names of its consent: the day it ends (`valid_until` is required by the reference)."""
+
+NOT_ANSWERS = [{}, {"other": []}, [], "text", None, 3]
+"""Bodies of a 200 that are not an object holding the member a place needs."""
+
+
+def answered(body, status=200):
+    return SimpleNamespace(status_code=status, text="answer", json=lambda: body)
+
+
+def not_json():
+    def fail():
+        raise ValueError("Expecting value: line 1 column 1 (char 0)")
+
+    return SimpleNamespace(status_code=200, text="<html>", json=fail)
+
+
+@tagged("post_install", "-at_install")
+class TestWhatTheBankAnswered(EnableBankingCase):
+    def assertRefused(self, call, *parts, absent=()):
+        """`call` is refused in words (a `ValidationError`) and the words hold every one of `parts` and none of `absent`; a crash of another kind is a failure of the probe, not a refusal."""
+        with self.assertRaises(ValidationError) as caught:
+            call()
+        for part in parts:
+            self.assertIn(part, str(caught.exception))
+        for part in absent:
+            self.assertNotIn(part, str(caught.exception))
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.env.company.country_id = cls.env.ref("base.lv")
+        cls.application.aspsp_country = cls.env.ref("base.lv")
+
+    def signed(self):
+        return mock.patch.object(
+            self.registry["enablebanking.application"], "_enablebanking_get_jwt_token", return_value="test-jwt"
+        )
+
+    def api(self, aspsps=None, auth=None, application=None):
+        """`requests.get` and `requests.post` that serve the registered application (or the answer about it that is given), the list of banks and the start of a consent as given."""
+
+        def get(url, params=None, headers=None, timeout=None):
+            if url.endswith("/application"):
+                return application or answered({"active": True, "redirect_urls": [self.application.redirect_url]})
+            if url.endswith("/aspsps"):
+                return aspsps
+            raise AssertionError(url)
+
+        def post(url, json=None, headers=None, timeout=None):
+            return auth
+
+        return mock.patch("requests.get", side_effect=get), mock.patch("requests.post", side_effect=post)
+
+    # ---------------------------------------------------------------------------------------------- the bank by its BIC
+    def look_up_the_bank(self, aspsps, application=None):
+        get, post = self.api(aspsps=aspsps, application=application)
+        with get, post, self.signed():
+            self.application.action_enablebanking_get_aspsp()
+
+    def test_a_list_of_banks_that_is_really_empty_is_told_as_no_bank_for_the_bic(self):
+        self.assertRefused(lambda: self.look_up_the_bank(answered({"aspsps": []})), "Could not find ASPSP info")
+
+    def test_an_answer_that_is_no_list_of_banks_is_refused_as_an_answer_that_cannot_be_read_and_not_as_no_bank(self):
+        for body in NOT_ANSWERS + [{"aspsps": "none"}, {"aspsps": None}, {"aspsps": ["Test ASPSP"]}]:
+            with self.subTest(body=body):
+                self.assertRefused(lambda: self.look_up_the_bank(answered(body)), "cannot read", "GET /aspsps", absent=("Could not find ASPSP info",))
+        self.assertRefused(lambda: self.look_up_the_bank(not_json()), "cannot read")
+
+    def test_a_bank_the_list_holds_is_found_by_its_bic(self):
+        self.look_up_the_bank(answered({"aspsps": [{"name": "Test ASPSP", "country": "LV", "bic": "BANKLV22"}]}))
+        self.assertEqual((self.application.aspsp_name, self.application.aspsp_country.code), ("Test ASPSP", "LV"))
+
+    # -------------------------------------------------------------------------------- the longest consent a bank allows
+    def ask_for_a_consent(self, aspsps, auth=None, application=None):
+        get, post = self.api(aspsps=aspsps, auth=auth or answered({"url": "https://bank.test/consent"}), application=application)
+        with get, post, self.signed():
+            return self.application.action_enablebanking_authenticate()
+
+    def test_a_bank_the_list_does_not_hold_is_told_so_and_an_answer_that_is_no_list_is_not_told_so(self):
+        with self.assertRaises(UserError) as caught:
+            self.ask_for_a_consent(answered({"aspsps": [{"name": "Other Bank", "country": "LV", "maximum_consent_validity": 86400}]}))
+        self.assertIn("is not in the list of banks", str(caught.exception))
+        for body in NOT_ANSWERS + [{"aspsps": "none"}, {"aspsps": [3]}]:
+            with self.subTest(body=body):
+                self.assertRefused(lambda: self.ask_for_a_consent(answered(body)), "cannot read", absent=("is not in the list of banks",))
+
+    # --------------------------------------------------------------------------------- the start of an authorization
+    def test_a_start_of_a_consent_gives_the_address_of_the_bank(self):
+        action = self.ask_for_a_consent(
+            answered({"aspsps": [{"name": "Test ASPSP", "country": "LV", "maximum_consent_validity": 15552000}]}),
+            auth=answered({"url": "https://bank.test/consent"}),
+        )
+        self.assertEqual(action["url"], "https://bank.test/consent")
+
+    def test_a_start_that_gives_no_address_is_refused_as_an_answer_that_cannot_be_read_and_is_no_crash(self):
+        listed = answered({"aspsps": [{"name": "Test ASPSP", "country": "LV", "maximum_consent_validity": 15552000}]})
+        for body in NOT_ANSWERS + [{"url": None}, {"url": 3}, {"url": ""}]:
+            with self.subTest(body=body):
+                self.assertRefused(lambda: self.ask_for_a_consent(listed, auth=answered(body)), "cannot read", "POST /auth")
+        self.assertFalse(self.application.sudo().enablebanking_state)  # no state is kept for a consent that was not started
+
+    # ------------------------------------------------------------------------------------- the session for a code
+    def open_session(self, body):
+        return self.application._enablebanking_open_session("a-code", {}, send=lambda *a, **k: body)
+
+    def test_a_session_that_names_accounts_is_taken_and_a_session_that_names_an_empty_list_is_taken_too(self):
+        self.assertEqual(self.open_session(answered({"session_id": "s", "access": ACCESS, "accounts": [account("uid-1")]}))["session_id"], "s")
+        self.assertEqual(self.open_session(answered({"session_id": "s", "access": ACCESS, "accounts": []}))["accounts"], [])
+
+    def test_a_session_that_names_no_list_of_accounts_is_refused_and_is_not_taken_for_a_session_with_none(self):
+        for body in NOT_ANSWERS + [{"session_id": "s"}, {"session_id": "s", "accounts": None}, {"session_id": "s", "accounts": "none"}, {"accounts": ["LV00"]}]:
+            with self.subTest(body=body):
+                self.assertRefused(lambda: self.open_session(answered(body)), "cannot read", "POST /sessions")
+
+    # ----------------------------------------------------------------------------------- a page of transactions
+    def test_a_page_with_no_transactions_is_a_page_and_a_body_that_holds_no_list_of_them_is_refused(self):
+        provider = self.provider
+        self.assertEqual(provider._enablebanking_transactions_page(answered({"transactions": []}))["transactions"], [])
+        for body in NOT_ANSWERS + [{"transactions": None}, {"transactions": "none"}, {"transactions": ["x"]}]:
+            with self.subTest(body=body):
+                self.assertRefused(lambda: provider._enablebanking_transactions_page(answered(body)), "cannot read", "transactions")
+
+    # ======================================================================================== an entry that lacks what its reader needs
+    # ------------------------------------------------------------------------ the bank by its BIC: a bank is a name and a country
+    def test_an_entry_of_the_list_that_names_no_bank_is_refused_and_is_not_no_bank_for_the_bic(self):
+        for aspsps in ([{}], [{"bic": "BANKLV22"}], [{"name": "Test ASPSP", "bic": "BANKLV22"}], [{"name": "", "country": "LV"}], [{"name": 3, "country": "LV"}]):
+            with self.subTest(aspsps=aspsps):
+                self.assertRefused(lambda: self.look_up_the_bank(answered({"aspsps": aspsps})), "cannot read", "GET /aspsps", absent=("Could not find ASPSP info",))
+
+    def test_a_list_of_other_banks_and_of_banks_that_give_no_bic_is_a_list_and_the_bank_is_told_not_found(self):
+        listed = [{"name": "Other Bank", "country": "LV", "bic": "OTHRLV22"}, {"name": "No Bic Bank", "country": "LV"}]
+        self.assertRefused(lambda: self.look_up_the_bank(answered({"aspsps": listed})), "Could not find ASPSP info", absent=("cannot read",))
+
+    # ------------------------------------------------------- the longest consent: the bank is found by its name, and says how long
+    def test_an_entry_of_the_list_that_names_no_bank_or_no_term_is_refused_and_is_not_no_bank_when_a_consent_starts(self):
+        for aspsps in (
+            [{}],
+            [{"maximum_consent_validity": 86400}],
+            [{"name": "Test ASPSP", "maximum_consent_validity": 86400}],
+            [{"name": "Test ASPSP", "country": "LV"}],
+            [{"name": "Test ASPSP", "country": "LV", "maximum_consent_validity": 0}],
+            [{"name": "Test ASPSP", "country": "LV", "maximum_consent_validity": "long"}],
+        ):
+            with self.subTest(aspsps=aspsps):
+                self.assertRefused(lambda: self.ask_for_a_consent(answered({"aspsps": aspsps})), "cannot read", absent=("is not in the list of banks",))
+
+    def test_a_list_that_holds_other_banks_says_the_bank_is_not_in_it_and_a_bank_with_only_its_name_country_and_term_is_a_bank(self):
+        others = [{"name": "Other Bank", "country": "LV", "maximum_consent_validity": 86400}, {"name": "No Bic Bank", "country": "LV", "maximum_consent_validity": 86400}]
+        with self.assertRaises(UserError) as caught:
+            self.ask_for_a_consent(answered({"aspsps": others}))
+        self.assertIn("is not in the list of banks", str(caught.exception))
+        self.assertNotIn("cannot read", str(caught.exception))
+        action = self.ask_for_a_consent(answered({"aspsps": [{"name": "Test ASPSP", "country": "LV", "maximum_consent_validity": 86400}]}))
+        self.assertEqual(action["url"], "https://bank.test/consent")
+
+    # ---------------------------------------------------------------------------- the application: the flags are said, not guessed
+    def test_an_answer_about_the_application_that_names_no_flag_or_no_redirects_is_refused_and_a_flag_that_says_no_is_told_as_no(self):
+        redirects = [self.application.redirect_url]
+        for body in ({"redirect_urls": redirects}, {"active": True}, {"active": "yes", "redirect_urls": redirects}, {"active": True, "redirect_urls": "none"}, {"active": True, "redirect_urls": [3]}):
+            with self.subTest(body=body):
+                self.assertRefused(lambda: self.look_up_the_bank(answered({"aspsps": []}), application=answered(body)), "cannot read", "GET /application", absent=("not yet activated", "not registered"))
+        self.assertRefused(lambda: self.look_up_the_bank(answered({"aspsps": []}), application=answered({"active": False, "redirect_urls": redirects})), "not yet activated", absent=("cannot read",))
+        self.assertRefused(lambda: self.look_up_the_bank(answered({"aspsps": []}), application=answered({"active": True, "redirect_urls": ["https://elsewhere.test/"]})), "not registered", absent=("cannot read",))
+
+    # ------------------------------------------------------------- the session: the end of the consent and the currency of an account
+    def test_a_session_that_names_no_end_of_its_consent_is_refused_and_is_not_a_consent_that_has_ended(self):
+        for access in (None, {}, {"valid_until": ""}, {"valid_until": 20990101}, "2099-01-01"):
+            body = {"session_id": "s", "accounts": [account("uid-1")]}
+            if access is not None:
+                body["access"] = access
+            with self.subTest(access=access):
+                self.assertRefused(lambda: self.open_session(answered(body)), "cannot read", "POST /sessions")
+        self.assertEqual(self.open_session(answered({"session_id": "s", "access": ACCESS, "accounts": [account("uid-1")]}))["access"], ACCESS)
+
+    def test_an_account_of_a_session_that_names_no_currency_is_refused_and_one_that_names_no_iban_no_uid_and_no_name_is_taken(self):
+        for accounts in ([{}], [{"uid": "uid-1"}], [{"currency": ""}], [account("uid-1"), {"uid": "uid-2"}], [{"currency": 978}]):
+            with self.subTest(accounts=accounts):
+                self.assertRefused(lambda: self.open_session(answered({"session_id": "s", "access": ACCESS, "accounts": accounts})), "cannot read", "POST /sessions")
+        bare = [{"currency": "EUR"}]  # the reference lets an account give no IBAN, no uid, no name
+        self.assertEqual(self.open_session(answered({"session_id": "s", "access": ACCESS, "accounts": bare}))["accounts"], bare)
+
+    # ---------------------------------------------------------------------------- the account chosen for the journal: its uid
+    def test_an_account_chosen_for_the_journal_that_has_no_uid_is_an_error_in_words_and_is_no_crash(self):
+        own = {"account_id": {"iban": OWN_IBAN}, "currency": "EUR"}
+        with self.assertRaises(UserError) as caught:
+            self.provider._enablebanking_account_uid({"accounts": [own]})
+        self.assertIn("uid", str(caught.exception))
+        self.assertEqual(self.provider._enablebanking_account_uid({"accounts": [{**own, "uid": "uid-1"}]}), "uid-1")
+
+    # ------------------------------------------------------------------------ a transaction: its amount, its direction, its status
+    def test_a_transaction_that_lacks_its_amount_its_direction_or_its_status_is_refused_and_a_bare_one_is_taken(self):
+        provider = self.provider
+        full = line("E-1", "1.00")
+        lacking = [
+            {},
+            {key: value for key, value in full.items() if key != "transaction_amount"},
+            {**full, "transaction_amount": {}},
+            {**full, "transaction_amount": {"currency": "EUR"}},
+            {key: value for key, value in full.items() if key != "credit_debit_indicator"},
+            {key: value for key, value in full.items() if key != "status"},
+        ]
+        for transaction in lacking:
+            with self.subTest(transaction=transaction):
+                self.assertRefused(lambda: provider._enablebanking_transactions_page(answered({"transactions": [full, transaction]})), "cannot read", "transactions")
+        bare = {"transaction_amount": {"currency": "EUR", "amount": "1.00"}, "credit_debit_indicator": "CRDT", "status": "BOOK"}  # the reference lets a transaction give no reference, no dates, no parties
+        self.assertEqual(provider._enablebanking_transactions_page(answered({"transactions": [full, bare]}))["transactions"], [full, bare])
