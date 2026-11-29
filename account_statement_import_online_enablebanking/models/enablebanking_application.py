@@ -179,11 +179,17 @@ class EnablebankingApplication(models.Model):
         self._enablebanking_check_may_ask_for_consent()
         return self._enablebanking_authorize()
 
+    #: Who asks the bank for a consent, and renews it: the accountants of the firm (`account.group_account_user`, the group the access to the application and to its provider is given to) and an
+    #: administrator. The manager group of accounting (`account.group_account_manager`) is not named: in Odoo 20 it implies the invoicing group only, so a manager who is no accountant would pass this door and
+    #: be refused one step after it. The application itself (its key, its bank, its address) stays the administrator's: `security/ir.access.csv` gives the accountants no right to make or change it, and the
+    #: session is written by the code of this module, not by the user.
+    ASKS_FOR_A_CONSENT = ("base.group_system", "account.group_account_user")
+
     @api.model
     def _enablebanking_check_may_ask_for_consent(self):
-        """A consent opens the accounts of the firm to the application: only an administrator asks the bank for one."""
-        if not self.env.user.has_group("base.group_system"):
-            raise AccessError(self.env._("Only an administrator can ask the bank for a consent."))
+        """A consent opens the accounts of the firm to the application: an administrator and the accountants ask the bank for one."""
+        if not any(self.env.user.has_group(group) for group in self.ASKS_FOR_A_CONSENT):
+            raise AccessError(self.env._("Only an administrator or an accountant can ask the bank for a consent."))
 
     def action_enablebanking_deauthorize(self):
         """

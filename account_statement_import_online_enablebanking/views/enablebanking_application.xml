@@ -11,7 +11,7 @@
             invisible="aspsp_name == False"
             type="object"
             name="action_enablebanking_authenticate"
-            groups="base.group_system"
+            groups="base.group_system,account.group_account_user"
             class="oe_highlight"
           />
           <button

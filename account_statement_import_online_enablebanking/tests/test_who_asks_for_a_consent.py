@@ -1,5 +1,5 @@
 # License AGPL-3.0 or later (https://www.gnu.org/licenses/agpl).
-"""Who asks the bank for a consent: the users of accounting (on the form of the application, on the journal and by a direct call), and nobody else but an administrator."""
+"""Who asks the bank for a consent: the accountants (on the form of the application, on the journal and by a direct call), and nobody else but an administrator."""
 from odoo.exceptions import AccessError, UserError
 from odoo.tests import tagged
 
@@ -17,7 +17,10 @@ class TestWhoAsksForAConsent(FirmsCase):
         group_user = cls.env.ref("base.group_user")
         # The journal is opened by an administrator who also keeps the books; the administrator of FirmsCase does not see it.
         cls.accounting_admin = cls._user("test-eb-accounting-admin", cls.own_company, group_user | cls.env.ref("base.group_system") | cls.env.ref("account.group_account_user"))
-        cls.manager = cls._user("test-eb-manager", cls.own_company, group_user | cls.env.ref("account.group_account_manager"))
+        # The manager group of Odoo 20 implies the invoicing group and not the accountant group: a manager who is no accountant has no access to the application and its provider, and is refused at the door.
+        manager_group = cls.env.ref("account.group_account_manager")
+        cls.manager = cls._user("test-eb-manager", cls.own_company, group_user | manager_group | manager_group.all_implied_ids)
+        cls.manager_accountant = cls._user("test-eb-manager-accountant", cls.own_company, group_user | manager_group | manager_group.all_implied_ids | cls.env.ref("account.group_account_user"))
         cls.invoicer = cls._user("test-eb-invoicer", cls.own_company, group_user | cls.env.ref("account.group_account_invoice"))
         cls.plain = cls._user("test-eb-plain", cls.own_company, group_user)
 
@@ -45,11 +48,11 @@ class TestWhoAsksForAConsent(FirmsCase):
     def test_an_accountant_goes_on_to_the_request_to_the_bank_on_the_method_of_the_journal(self):
         self.assert_goes_on_to_the_bank(self.journal.with_user(self.accountant).action_enablebanking_authenticate)
 
-    def test_a_manager_of_accounting_goes_on_to_the_request_to_the_bank_on_the_method_of_the_application(self):
-        self.assert_goes_on_to_the_bank(self.application.with_user(self.manager).action_enablebanking_authenticate)
+    def test_a_manager_who_is_also_an_accountant_goes_on_to_the_request_to_the_bank_on_the_method_of_the_application(self):
+        self.assert_goes_on_to_the_bank(self.application.with_user(self.manager_accountant).action_enablebanking_authenticate)
 
-    def test_a_manager_of_accounting_goes_on_to_the_request_to_the_bank_on_the_method_of_the_journal(self):
-        self.assert_goes_on_to_the_bank(self.journal.with_user(self.manager).action_enablebanking_authenticate)
+    def test_a_manager_who_is_also_an_accountant_goes_on_to_the_request_to_the_bank_on_the_method_of_the_journal(self):
+        self.assert_goes_on_to_the_bank(self.journal.with_user(self.manager_accountant).action_enablebanking_authenticate)
 
     def test_an_administrator_goes_on_to_the_request_to_the_bank_on_the_method_of_the_application(self):
         self.assert_goes_on_to_the_bank(self.application.with_user(self.admin).action_enablebanking_authenticate)
@@ -57,15 +60,15 @@ class TestWhoAsksForAConsent(FirmsCase):
     def test_an_administrator_goes_on_to_the_request_to_the_bank_on_the_method_of_the_journal(self):
         self.assert_goes_on_to_the_bank(self.journal.with_user(self.accounting_admin).action_enablebanking_authenticate)
 
-    # ---- the door: a user of the firm who is no user of accounting is refused, and nothing is kept
+    # ---- the door: a user of the firm who is no accountant (a plain user, an invoicer, a manager who is no accountant) is refused, and nothing is kept
 
-    def test_a_user_of_the_firm_without_a_group_of_accounting_is_refused_on_the_method_of_the_application(self):
-        for user in (self.plain, self.invoicer):
+    def test_a_user_of_the_firm_who_is_no_accountant_is_refused_on_the_method_of_the_application(self):
+        for user in (self.plain, self.invoicer, self.manager):
             with self.subTest(user=user.login):
                 self.assert_refused_by_the_door(self.application.with_user(user).action_enablebanking_authenticate)
 
-    def test_a_user_of_the_firm_without_a_group_of_accounting_is_refused_on_the_method_of_the_journal(self):
-        for user in (self.plain, self.invoicer):
+    def test_a_user_of_the_firm_who_is_no_accountant_is_refused_on_the_method_of_the_journal(self):
+        for user in (self.plain, self.invoicer, self.manager):
             with self.subTest(user=user.login):
                 self.assert_refused_by_the_door(self.journal.with_user(user).action_enablebanking_authenticate)
 
