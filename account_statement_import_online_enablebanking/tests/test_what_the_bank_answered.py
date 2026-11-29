@@ -139,6 +139,12 @@ class TestWhatTheBankAnswered(EnableBankingCase):
             with self.subTest(body=body):
                 self.assertRefused(lambda: self.open_session(answered(body)), "cannot read", "POST /sessions")
 
+    def test_a_session_that_names_no_number_of_itself_is_refused_because_the_bank_cannot_be_asked_to_end_it(self):
+        """The number of the session is what `DELETE /sessions/<id>` and `GET /sessions/<id>` need: a consent kept without it can be shown and cannot be ended or looked at the bank."""
+        for number in ({}, {"session_id": None}, {"session_id": ""}, {"session_id": "  "}, {"session_id": 3}, {"session_id": ["s"]}):
+            with self.subTest(number=number):
+                self.assertRefused(lambda: self.open_session(answered({**number, "access": ACCESS, "accounts": [account("uid-1")]})), "cannot read", "POST /sessions")
+
     # ----------------------------------------------------------------------------------- a page of transactions
     def test_a_page_with_no_transactions_is_a_page_and_a_body_that_holds_no_list_of_them_is_refused(self):
         provider = self.provider
