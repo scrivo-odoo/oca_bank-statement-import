@@ -471,6 +471,18 @@ class EnablebankingApplication(models.Model):
         )
         return session
 
+    def _enablebanking_take_code(self, auth_code):
+        """Take the code the bank returned for a session and store the session on this application; return the session.
+
+        This is all the return of the bank does to an application it has found, so a caller that found the application by its own means (not by `enablebanking_state`, which a new consent replaces and
+        the end of a consent erases) takes the code the same way and does not repeat the steps. An accountant reads the application but does not write it; storing the session is this method's job.
+        """
+        self.ensure_one()
+        jwt = self._enablebanking_get_jwt_token()
+        session = self._enablebanking_open_session(auth_code, {"Authorization": f"Bearer {jwt}"})
+        self.sudo().session = json.dumps(session)
+        return session
+
     @api.model
     def _enablebanking_body(self, answer, request_name):
         """The body of an answer of the API as an object: the one door through which this module reads what the bank said.
