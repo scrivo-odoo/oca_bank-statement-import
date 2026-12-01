@@ -225,6 +225,32 @@ class TestAmountSeparators(TransactionCase):
                 with self.assertRaises(UserError):
                     self._parse(thousands, decimal, cell)
 
+    def test_every_group_of_thousands_without_decimals_has_three_digits(self):
+        # "1.23.456" was read as 123456 and "1.2.345" as 12345: only the last
+        # group was looked at.
+        refused = [
+            ("dot", "comma", "1.23.456"),
+            ("dot", "comma", "1.2.345"),
+            ("comma", "dot", "1,23,456"),
+            ("dot", "comma", "1234.567"),
+            ("quote", "none", "1'23'456"),
+            ("none", "none", "1 23 456"),
+        ]
+        for thousands, decimal, cell in refused:
+            with self.subTest(mapping=f"{thousands}/{decimal}", cell=cell):
+                with self.assertRaises(UserError):
+                    self._parse(thousands, decimal, cell)
+
+    def test_groups_of_three_digits_without_decimals_are_read(self):
+        read = [
+            ("dot", "comma", "1.234.567", 1234567.0),
+            ("comma", "dot", "1,234,567", 1234567.0),
+            ("none", "none", "1 234 567", 12345.67),
+        ]
+        for thousands, decimal, cell, expected in read:
+            with self.subTest(mapping=f"{thousands}/{decimal}", cell=cell):
+                self.assertEqual(self._parse(thousands, decimal, cell), expected)
+
     def test_more_than_one_number_in_a_cell_is_refused(self):
         # "12 EUR 34.50" was read as 1234.5: the text between the numbers was
         # dropped and the two numbers were joined.

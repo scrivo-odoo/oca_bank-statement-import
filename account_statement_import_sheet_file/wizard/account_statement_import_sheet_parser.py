@@ -484,15 +484,14 @@ class AccountStatementImportSheetParser(models.TransientModel):
         if len(separators) > 1 or not all(groups):
             return self.env._("the groups of digits are not separated alike")
         separator = next(char for char in integer if not char.isdigit())
-        if separator == thousands:
+        if separator == thousands and fraction:
             # A misplaced named separator inside a number with decimals is read
-            # as it always was; without decimals the last group is the thousands.
-            grouped = bool(fraction) or len(groups[-1]) == 3
-        else:
-            # A space or an apostrophe is a mark between groups of three digits.
-            grouped = len(groups[0]) <= 3 and all(
-                len(group) == 3 for group in groups[1:]
-            )
+            # as it always was.
+            return None
+        # Otherwise every group after the first holds exactly three digits: a
+        # space or an apostrophe is a mark between such groups, and so is the
+        # named thousands separator of a number without decimals.
+        grouped = len(groups[0]) <= 3 and all(len(group) == 3 for group in groups[1:])
         if not grouped:
             return self.env._(
                 "a separator stands where the groups of three digits do not"
