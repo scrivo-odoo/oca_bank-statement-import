@@ -356,21 +356,6 @@ class TestAccountStatementImportSheetFile(common.TransactionCase):
             ("-", 0, self.mock_mapping_comma_dot),  # sign only (empty amount)
             ("+", 0, self.mock_mapping_comma_dot),  # sign only (empty amount)
             (
-                "12,34.56",
-                1234.56,
-                self.mock_mapping_comma_dot,
-            ),  # unusual thousand separator placement
-            (
-                "1234,567.89",
-                1234567.89,
-                self.mock_mapping_comma_dot,
-            ),  # missing one separator
-            (
-                "1234.567,89",
-                1234567.89,
-                self.mock_mapping_dot_comma,
-            ),  # inverted separators
-            (
                 "123456",
                 1234.56,
                 self.mock_mapping_none_none,
@@ -381,6 +366,17 @@ class TestAccountStatementImportSheetFile(common.TransactionCase):
             with self.subTest(value=value):
                 result = self.parser._parse_decimal(value, mock_mapping)
                 self.assertEqual(result, expected, f"Failed for value: {value}")
+
+        # A separator that does not stand between groups of three digits is not
+        # dropped: the cell would be read as another number.
+        refused_cases = [
+            ("12,34.56", self.mock_mapping_comma_dot),  # unusual placement
+            ("1234,567.89", self.mock_mapping_comma_dot),  # first group too long
+            ("1234.567,89", self.mock_mapping_dot_comma),  # inverted separators
+        ]
+        for value, mock_mapping in refused_cases:
+            with self.subTest(value=value), self.assertRaises(UserError):
+                self.parser._parse_decimal(value, mock_mapping)
 
     def test_decimal_and_float_inputs(self):
         # Test direct Decimal and float inputs
