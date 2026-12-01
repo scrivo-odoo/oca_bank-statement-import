@@ -98,3 +98,34 @@ class TestAmountSeparators(TransactionCase):
     def test_a_currency_mark_and_spaces_around_the_amount_are_still_ignored(self):
         self._import(self._mapping("none", "dot"), ["EUR 40.50", " 12.00 "])
         self.assertEqual(self._amounts_in_the_journal(), [12.0, 40.5])
+
+    def test_unnamed_comma_without_a_decimal_separator_is_refused(self):
+        # With no decimal separator the last two digits are the cents: "1,000"
+        # was read as 10.00.
+        self._assert_refused(self._mapping("none", "none"), ["1,000"], "1,000")
+
+    def test_unnamed_point_without_a_decimal_separator_is_refused(self):
+        self._assert_refused(self._mapping("comma", "none"), ["1.000"], "1.000")
+
+    def test_amounts_without_a_decimal_separator_are_read_as_cents(self):
+        self._import(self._mapping("none", "none"), ["1000", "-250"])
+        self.assertEqual(self._amounts_in_the_journal(), [-2.5, 10.0])
+
+    def test_the_thousands_separator_without_a_decimal_separator_is_read(self):
+        self._import(self._mapping("comma", "none"), ["1,000"])
+        self.assertEqual(self._amounts_in_the_journal(), [10.0])
+
+    def test_a_currency_mark_with_a_point_is_still_ignored(self):
+        self._import(self._mapping("none", "comma"), ["kr. 40,50", "12,00 kr."])
+        self.assertEqual(self._amounts_in_the_journal(), [12.0, 40.5])
+
+    def test_an_unnamed_separator_in_the_number_beside_a_currency_mark_is_refused(
+        self,
+    ):
+        self._assert_refused(
+            self._mapping("none", "comma"), ["12,00", "kr. 40.50"], "kr. 40.50"
+        )
+
+    def test_a_thousands_and_decimal_amount_beside_a_currency_mark_is_read(self):
+        self._import(self._mapping("dot", "comma"), ["kr. 1.000,50"])
+        self.assertEqual(self._amounts_in_the_journal(), [1000.5])
