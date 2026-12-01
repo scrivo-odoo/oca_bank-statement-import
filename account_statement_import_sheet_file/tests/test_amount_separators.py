@@ -154,9 +154,9 @@ class TestAmountSeparators(TransactionCase):
     # as another magnitude or another sign": each answer comes from what the
     # cell shows under the separators the mapping names, not from the code.
 
-    def _parse(self, thousands, decimal, cell):
+    def _parse(self, thousands, decimal, cell, journal=None):
         parser = self.env["account.statement.import.sheet.parser"].with_context(
-            journal_id=self.journal.id
+            journal_id=(journal or self.journal).id
         )
         return parser._parse_decimal(cell, self._mapping(thousands, decimal))
 
@@ -301,6 +301,101 @@ class TestAmountSeparators(TransactionCase):
                 except UserError:
                     continue
                 self.assertNotEqual(result, 40.5)
+
+    def test_a_minus_and_digits_written_in_another_form_are_read(self):
+        # The small and the fullwidth hyphen-minus were dropped, and the amount
+        # came out with the opposite sign: a character no check named passed.
+        read = [
+            ("﹣" + "40,50", -40.5),
+            ("－" + "40,50", -40.5),
+            ("－４０，５０", -40.5),
+            ("＋" + "40,50", 40.5),
+            ("４０,５０", 40.5),
+            ("٤٠,٥٠", 40.5),
+            ("1 000,50", 1000.5),
+            ("1 000,50", 1000.5),
+            ("40,50 €", 40.5),
+            ("€ 40,50", 40.5),
+            ("$-40,50", -40.5),
+        ]
+        for cell, expected in read:
+            with self.subTest(cell=cell):
+                self.assertEqual(self._parse("none", "comma", cell), expected)
+
+    def test_the_wrappers_of_a_text_cell_are_taken_off(self):
+        # What a spreadsheet or an export puts around a value and the eye does
+        # not read as part of it: the apostrophe Excel puts before a text value,
+        # quotes, a formula that holds a text, invisible and blank characters.
+        read = [
+            ("'579,68 USD", 579.68),
+            ("’579,68", 579.68),
+            ("‘579,68", 579.68),
+            ('"40,50"', 40.5),
+            ("“40,50”", 40.5),
+            ("'40,50'", 40.5),
+            ('="40,50"', 40.5),
+            ("﻿40,50", 40.5),
+            ("40,50​", 40.5),
+            ("‎40,50", 40.5),
+            ("\t40,50\r\n", 40.5),
+            ("​-40,50", -40.5),
+            ("'-40,50", -40.5),
+            ("1​000,50", 1000.5),
+            ("40,50 ", 40.5),
+        ]
+        for cell, expected in read:
+            with self.subTest(cell=cell):
+                self.assertEqual(self._parse("none", "comma", cell), expected)
+
+    def test_a_wrapper_that_does_not_close_is_refused(self):
+        for cell in ["“40,50", '"40,50', "40,50'", "''40,50", '="40,50']:
+            with self.subTest(cell=cell):
+                with self.assertRaises(UserError):
+                    self._parse("none", "comma", cell)
+
+    def test_a_character_that_is_no_sign_digit_or_mark_is_refused(self):
+        # None of these may be dropped: a sign after the number, a hyphen or a
+        # dash that is not the minus sign, a digit written as a footnote mark.
+        refused = [
+            "40,50" + "－",
+            "‐" + "40,50",
+            "–" + "40,50",
+            "−" + "40,50",
+            "40,50²",
+            "40,50①",
+        ]
+        for cell in refused:
+            with self.subTest(cell=cell):
+                with self.assertRaises(UserError):
+                    self._parse("none", "comma", cell)
+
+    def test_every_digit_of_an_amount_without_a_decimal_separator_is_kept(self):
+        # "5" in cents was read as 0.5: the digits were cut at the wrong place.
+        read = [
+            ("0", 0.0),
+            ("5", 0.05),
+            ("50", 0.5),
+            ("123", 1.23),
+            ("123456", 1234.56),
+        ]
+        for cell, expected in read:
+            with self.subTest(cell=cell):
+                self.assertEqual(self._parse("none", "none", cell), expected)
+
+    def test_a_currency_without_decimals_reads_the_whole_number(self):
+        # With no decimal separator the last digits are the cents of the
+        # currency of the journal; a currency with no cents has none to cut.
+        yen = self.env.ref("base.JPY")
+        yen.write({"active": True})
+        journal = self.env["account.journal"].create(
+            {
+                "name": "Bank yen probe",
+                "code": "SEPJP",
+                "type": "bank",
+                "currency_id": yen.id,
+            }
+        )
+        self.assertEqual(self._parse("none", "none", "1000", journal=journal), 1000.0)
 
     def test_the_default_mapping_refuses_a_decimal_point_through_the_import(self):
         self._assert_refused(self._mapping("dot", "comma"), ["12,00", "40.50"], "40.50")
