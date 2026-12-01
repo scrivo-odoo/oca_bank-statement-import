@@ -76,7 +76,9 @@ class TestAmountSeparators(TransactionCase):
         self._assert_refused(self._mapping("none", "dot"), ["12.00", "40,50"], "40,50")
 
     def test_decimal_point_under_a_decimal_comma_mapping_is_refused(self):
-        self._assert_refused(self._mapping("none", "comma"), ["12,00", "40.50"], "40.50")
+        self._assert_refused(
+            self._mapping("none", "comma"), ["12,00", "40.50"], "40.50"
+        )
 
     def test_unnamed_thousands_comma_is_refused(self):
         # The mapping names no thousands separator: the file is not the layout
@@ -147,3 +149,117 @@ class TestAmountSeparators(TransactionCase):
     def test_text_around_the_digits_is_ignored_without_a_decimal_separator(self):
         self._import(self._mapping("none", "none"), ["kr. 1000", "-1000 EUR"])
         self.assertEqual(self._amounts_in_the_journal(), [-10.0, 10.0])
+
+    # The cells below are the labelled sample of the class "an amount cell read
+    # as another magnitude or another sign": each answer comes from what the
+    # cell shows under the separators the mapping names, not from the code.
+
+    def _parse(self, thousands, decimal, cell):
+        parser = self.env["account.statement.import.sheet.parser"].with_context(
+            journal_id=self.journal.id
+        )
+        return parser._parse_decimal(cell, self._mapping(thousands, decimal))
+
+    def test_a_cell_in_the_form_the_mapping_names_is_read(self):
+        read = [
+            ("none", "dot", "40.50", 40.5),
+            ("none", "comma", "40,50", 40.5),
+            ("none", "none", "1000", 10.0),
+            ("comma", "none", "1,000", 10.0),
+            ("dot", "none", "1.000", 10.0),
+            ("quote", "comma", "1'000,50", 1000.5),
+            ("quote", "dot", "1'000.50", 1000.5),
+            ("quote", "comma", "1'000'000,50", 1000000.5),
+            ("dot", "comma", "1.234", 1234.0),
+            ("comma", "dot", "1,234", 1234.0),
+            ("comma", "dot", "1,000.50", 1000.5),
+            ("dot", "comma", "1.000,50", 1000.5),
+            ("comma", "dot", "1,000,000.50", 1000000.5),
+            ("dot", "comma", "1.000.000", 1000000.0),
+            # A misplaced named separator inside a number with decimals was
+            # read before and stays read.
+            ("comma", "dot", "12,34.56", 1234.56),
+            ("comma", "dot", "1234,567.89", 1234567.89),
+            ("dot", "comma", "1234.567,89", 1234567.89),
+            # A currency mark and a sign around the number.
+            ("none", "comma", "kr. 40,50", 40.5),
+            ("none", "comma", "12,00 kr.", 12.0),
+            ("none", "dot", "EUR 34.50", 34.5),
+            ("none", "comma", "34,50 EUR", 34.5),
+            ("none", "comma", "-kr. 40,50", -40.5),
+            ("none", "comma", "kr. -40,50", -40.5),
+            ("none", "comma", "+40,50", 40.5),
+            ("none", "comma", "- 40,50", -40.5),
+            # An apostrophe or a space between groups of three digits.
+            ("none", "dot", "1 234.50", 1234.5),
+            ("none", "comma", "1 000,50", 1000.5),
+            ("none", "comma", "1 000,50", 1000.5),
+            ("none", "comma", "1'000,50", 1000.5),
+            ("none", "comma", "1’000,50", 1000.5),
+        ]
+        for thousands, decimal, cell, expected in read:
+            with self.subTest(mapping=f"{thousands}/{decimal}", cell=cell):
+                self.assertEqual(self._parse(thousands, decimal, cell), expected)
+
+    def test_a_named_separator_where_the_decimals_stand_is_refused(self):
+        # "40.50" under the default mapping (point for thousands, comma for
+        # decimals) was read as 4050.0, a hundred times the cell.
+        refused = [
+            ("dot", "comma", "40.50"),
+            ("comma", "dot", "40,50"),
+            ("comma", "dot", "-40,50"),
+            ("dot", "comma", "kr. 40.50"),
+            ("quote", "comma", "1'00"),
+            ("dot", "comma", "1.000.50"),
+        ]
+        for thousands, decimal, cell in refused:
+            with self.subTest(mapping=f"{thousands}/{decimal}", cell=cell):
+                with self.assertRaises(UserError):
+                    self._parse(thousands, decimal, cell)
+
+    def test_the_thousands_separator_after_the_decimal_one_is_refused(self):
+        # "1,000.50" under point-thousands and comma-decimals was read as 1.0005.
+        refused = [("dot", "comma", "1,000.50"), ("comma", "dot", "1.000,50")]
+        for thousands, decimal, cell in refused:
+            with self.subTest(mapping=f"{thousands}/{decimal}", cell=cell):
+                with self.assertRaises(UserError):
+                    self._parse(thousands, decimal, cell)
+
+    def test_more_than_one_number_in_a_cell_is_refused(self):
+        # "12 EUR 34.50" was read as 1234.5: the text between the numbers was
+        # dropped and the two numbers were joined.
+        refused = [
+            ("none", "dot", "12 EUR 34.50"),
+            ("none", "comma", "12 EUR 34,50"),
+            ("none", "comma", "40,50 / 12,00"),
+            ("none", "dot", "12 34.50"),
+            ("none", "comma", "1 00,50"),
+        ]
+        for thousands, decimal, cell in refused:
+            with self.subTest(mapping=f"{thousands}/{decimal}", cell=cell):
+                with self.assertRaises(UserError):
+                    self._parse(thousands, decimal, cell)
+
+    def test_a_sign_the_import_does_not_read_is_not_dropped(self):
+        # Brackets, a minus after the number and the typographic minus were
+        # dropped, and the amount came out with the opposite sign.
+        for cell in ["(40,50)", "(kr. 40,50)", "40,50-", "−40,50"]:
+            with self.subTest(cell=cell):
+                try:
+                    result = self._parse("none", "comma", cell)
+                except UserError:
+                    continue
+                self.assertNotEqual(result, 40.5)
+
+    def test_the_default_mapping_refuses_a_decimal_point_through_the_import(self):
+        self._assert_refused(self._mapping("dot", "comma"), ["12,00", "40.50"], "40.50")
+
+    def test_two_numbers_in_a_cell_are_refused_through_the_import(self):
+        self._assert_refused(
+            self._mapping("none", "dot"), ["12.00", "12 EUR 34.50"], "12 EUR 34.50"
+        )
+
+    def test_a_number_in_brackets_is_refused_through_the_import(self):
+        self._assert_refused(
+            self._mapping("none", "comma"), ["12,00", "(40,50)"], "(40,50)"
+        )

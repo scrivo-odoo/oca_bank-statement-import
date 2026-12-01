@@ -23,6 +23,9 @@ from odoo.tools.mimetypes import MIMETYPE_HEAD_SIZE, guess_mimetype
 
 _logger = logging.getLogger(__name__)
 
+# One number inside a cell: digits with separators, spaces or apostrophes between.
+AMOUNT_NUMBER = re.compile(r"\d(?:[\d.,'’\s]*\d)?")
+
 try:
     from csv import reader
 except (OSError, ImportError) as err:  # pragma: no cover
@@ -411,20 +414,20 @@ class AccountStatementImportSheetParser(models.TransientModel):
         return [transaction]
 
     @api.model
-    def _parse_decimal(self, value, mapping):
-        if isinstance(value, Decimal):
-            return float(value)
-        elif isinstance(value, float):
-            return value
-        thousands, decimal = mapping._get_float_separators()
-        # A point or a comma that the mapping does not name is not dropped
-        # silently: "40,50" read with the decimal point and no thousands
-        # separator would become 4050. The cleanup below joins every digit
-        # between the first and the last one, so exactly that span is checked
-        # and a currency mark around the number (e.g. "kr.") is ignored.
+    def _check_amount_cell(self, value, mapping, thousands, decimal):
+        """Refuse a cell that is not one number in the form the mapping names.
+
+        `_parse_decimal` drops text, spaces, signs and separators afterwards, and
+        what it drops must not change the magnitude or the sign of the amount:
+        "40,50" would become 4050, "12 EUR 34,50" 1234.5, "(40,50)" 40.5.
+        Only the number itself is checked, so a currency mark such as "kr." keeps
+        being ignored.
+        """
+        numbers = list(AMOUNT_NUMBER.finditer(value))
+        if not numbers:
+            return
         unnamed = {".", ","} - {thousands, decimal}
-        number = re.search(r"\d.*\d|\d", value, re.DOTALL)
-        if number and any(char in unnamed for char in number.group()):
+        if any(char in unnamed for number in numbers for char in number.group()):
             raise UserError(
                 self.env._(
                     "The amount %(value)s has a point or a comma that the "
@@ -437,6 +440,73 @@ class AccountStatementImportSheetParser(models.TransientModel):
                     decimal=mapping.float_decimal_sep,
                 )
             )
+        reason = self._get_amount_cell_reason(value, numbers, thousands, decimal)
+        if reason:
+            raise UserError(
+                self.env._(
+                    "The amount %(value)s cannot be read with the mapping "
+                    "%(mapping)s: %(reason)s.",
+                    value=value,
+                    mapping=mapping.name,
+                    reason=reason,
+                )
+            )
+
+    @api.model
+    def _get_amount_cell_reason(self, value, numbers, thousands, decimal):
+        """Why the cell does not show one readable number, or None."""
+        if len(numbers) > 1:
+            return self.env._("the cell holds more than one number")
+        number = numbers[0]
+        before = value[: number.start()]
+        after = value[number.end() :]
+        if (
+            sum(char in "+-" for char in before) > 1
+            or any(char in "+-−–" for char in after)
+            or any(char in "−–" for char in before)
+            or ("(" in before and ")" in after)
+        ):
+            return self.env._("the sign is not a minus or a plus before the number")
+        text = number.group()
+        integer, fraction = (
+            (text.split(decimal, 1) + [""])[:2] if decimal else (text, "")
+        )
+        if not fraction.isdigit() and fraction:
+            return self.env._("a separator stands after the decimals separator")
+        groups = re.split(r"\D", integer)
+        if len(groups) == 1:
+            return None
+        separators = {
+            "space" if char.isspace() else char
+            for char in integer
+            if not char.isdigit()
+        }
+        if len(separators) > 1 or not all(groups):
+            return self.env._("the groups of digits are not separated alike")
+        separator = next(char for char in integer if not char.isdigit())
+        if separator == thousands:
+            # A misplaced named separator inside a number with decimals is read
+            # as it always was; without decimals the last group is the thousands.
+            grouped = bool(fraction) or len(groups[-1]) == 3
+        else:
+            # A space or an apostrophe is a mark between groups of three digits.
+            grouped = len(groups[0]) <= 3 and all(
+                len(group) == 3 for group in groups[1:]
+            )
+        if not grouped:
+            return self.env._(
+                "a separator stands where the groups of three digits do not"
+            )
+        return None
+
+    @api.model
+    def _parse_decimal(self, value, mapping):
+        if isinstance(value, Decimal):
+            return float(value)
+        elif isinstance(value, float):
+            return value
+        thousands, decimal = mapping._get_float_separators()
+        self._check_amount_cell(value, mapping, thousands, decimal)
         # Remove all characters except digits, thousands separator,
         # decimal separator, and signs
         value = re.sub(
