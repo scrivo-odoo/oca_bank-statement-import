@@ -176,11 +176,6 @@ class TestAmountSeparators(TransactionCase):
             ("dot", "comma", "1.000,50", 1000.5),
             ("comma", "dot", "1,000,000.50", 1000000.5),
             ("dot", "comma", "1.000.000", 1000000.0),
-            # A misplaced named separator inside a number with decimals was
-            # read before and stays read.
-            ("comma", "dot", "12,34.56", 1234.56),
-            ("comma", "dot", "1234,567.89", 1234567.89),
-            ("dot", "comma", "1234.567,89", 1234567.89),
             # A currency mark and a sign around the number.
             ("none", "comma", "kr. 40,50", 40.5),
             ("none", "comma", "12,00 kr.", 12.0),
@@ -246,6 +241,36 @@ class TestAmountSeparators(TransactionCase):
             ("dot", "comma", "1.234.567", 1234567.0),
             ("comma", "dot", "1,234,567", 1234567.0),
             ("none", "none", "1 234 567", 12345.67),
+        ]
+        for thousands, decimal, cell, expected in read:
+            with self.subTest(mapping=f"{thousands}/{decimal}", cell=cell):
+                self.assertEqual(self._parse(thousands, decimal, cell), expected)
+
+    def test_every_group_of_thousands_with_decimals_has_three_digits(self):
+        # "1.23.456,50" was read as 123456.5, and "12,34.56" as 1234.56: a
+        # separator that does not stand between groups of three digits was
+        # dropped because decimals followed.
+        refused = [
+            ("dot", "comma", "1.23.456,50"),
+            ("comma", "dot", "1,23,456.50"),
+            ("dot", "comma", "1.2.345,50"),
+            ("dot", "comma", "12.34,56"),
+            ("quote", "comma", "1'2'345,50"),
+            ("comma", "dot", "12,34.56"),
+            ("comma", "dot", "1234,567.89"),
+            ("dot", "comma", "1234.567,89"),
+        ]
+        for thousands, decimal, cell in refused:
+            with self.subTest(mapping=f"{thousands}/{decimal}", cell=cell):
+                with self.assertRaises(UserError):
+                    self._parse(thousands, decimal, cell)
+
+    def test_groups_of_three_digits_with_decimals_are_read(self):
+        read = [
+            ("dot", "comma", "1.234.567,89", 1234567.89),
+            ("comma", "dot", "1,234,567.89", 1234567.89),
+            ("dot", "comma", "123.456,50", 123456.5),
+            ("comma", "dot", "1,234.5", 1234.5),
         ]
         for thousands, decimal, cell, expected in read:
             with self.subTest(mapping=f"{thousands}/{decimal}", cell=cell):

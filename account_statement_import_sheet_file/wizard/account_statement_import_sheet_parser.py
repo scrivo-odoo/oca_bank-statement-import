@@ -440,7 +440,7 @@ class AccountStatementImportSheetParser(models.TransientModel):
                     decimal=mapping.float_decimal_sep,
                 )
             )
-        reason = self._get_amount_cell_reason(value, numbers, thousands, decimal)
+        reason = self._get_amount_cell_reason(value, numbers, decimal)
         if reason:
             raise UserError(
                 self.env._(
@@ -453,7 +453,7 @@ class AccountStatementImportSheetParser(models.TransientModel):
             )
 
     @api.model
-    def _get_amount_cell_reason(self, value, numbers, thousands, decimal):
+    def _get_amount_cell_reason(self, value, numbers, decimal):
         """Why the cell does not show one readable number, or None."""
         if len(numbers) > 1:
             return self.env._("the cell holds more than one number")
@@ -483,14 +483,10 @@ class AccountStatementImportSheetParser(models.TransientModel):
         }
         if len(separators) > 1 or not all(groups):
             return self.env._("the groups of digits are not separated alike")
-        separator = next(char for char in integer if not char.isdigit())
-        if separator == thousands and fraction:
-            # A misplaced named separator inside a number with decimals is read
-            # as it always was.
-            return None
-        # Otherwise every group after the first holds exactly three digits: a
-        # space or an apostrophe is a mark between such groups, and so is the
-        # named thousands separator of a number without decimals.
+        # A separator between groups of digits (the named thousands separator, a
+        # space, an apostrophe) stands between groups of three: the first group
+        # holds one to three digits and every other group exactly three, with
+        # decimals or without.
         grouped = len(groups[0]) <= 3 and all(len(group) == 3 for group in groups[1:])
         if not grouped:
             return self.env._(
