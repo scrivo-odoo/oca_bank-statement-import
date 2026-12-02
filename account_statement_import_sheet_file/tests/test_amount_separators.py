@@ -129,3 +129,21 @@ class TestAmountSeparators(TransactionCase):
     def test_a_thousands_and_decimal_amount_beside_a_currency_mark_is_read(self):
         self._import(self._mapping("dot", "comma"), ["kr. 1.000,50"])
         self.assertEqual(self._amounts_in_the_journal(), [1000.5])
+
+    def test_a_separator_split_from_the_digits_by_text_is_refused(self):
+        # The cleanup joins every digit of the cell, so "1 text,000" is the
+        # number 1000 whatever the text between the digits says.
+        self._assert_refused(
+            self._mapping("none", "none"), ["1 text,000"], "1 text,000"
+        )
+
+    def test_a_decimal_separator_split_by_text_is_refused_under_a_named_mapping(
+        self,
+    ):
+        self._assert_refused(
+            self._mapping("none", "dot"), ["12.00", "40 EUR,50"], "40 EUR,50"
+        )
+
+    def test_text_around_the_digits_is_ignored_without_a_decimal_separator(self):
+        self._import(self._mapping("none", "none"), ["kr. 1000", "-1000 EUR"])
+        self.assertEqual(self._amounts_in_the_journal(), [-10.0, 10.0])

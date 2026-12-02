@@ -419,23 +419,24 @@ class AccountStatementImportSheetParser(models.TransientModel):
         thousands, decimal = mapping._get_float_separators()
         # A point or a comma that the mapping does not name is not dropped
         # silently: "40,50" read with the decimal point and no thousands
-        # separator would become 4050. Only the number itself is checked, so a
-        # currency mark such as "kr." keeps being ignored.
+        # separator would become 4050. The cleanup below joins every digit
+        # between the first and the last one, so exactly that span is checked
+        # and a currency mark around the number (e.g. "kr.") is ignored.
         unnamed = {".", ","} - {thousands, decimal}
-        for number in re.findall(r"\d(?:[\d.,'\u2019\s]*\d)?", value):
-            if any(char in unnamed for char in number):
-                raise UserError(
-                    self.env._(
-                        "The amount %(value)s has a point or a comma that the "
-                        "mapping %(mapping)s does not name (thousands separator: "
-                        "%(thousands)s, decimals separator: %(decimal)s). Choose "
-                        "the separators the file uses.",
-                        value=value,
-                        mapping=mapping.name,
-                        thousands=mapping.float_thousands_sep,
-                        decimal=mapping.float_decimal_sep,
-                    )
+        number = re.search(r"\d.*\d|\d", value, re.DOTALL)
+        if number and any(char in unnamed for char in number.group()):
+            raise UserError(
+                self.env._(
+                    "The amount %(value)s has a point or a comma that the "
+                    "mapping %(mapping)s does not name (thousands separator: "
+                    "%(thousands)s, decimals separator: %(decimal)s). Choose "
+                    "the separators the file uses.",
+                    value=value,
+                    mapping=mapping.name,
+                    thousands=mapping.float_thousands_sep,
+                    decimal=mapping.float_decimal_sep,
                 )
+            )
         # Remove all characters except digits, thousands separator,
         # decimal separator, and signs
         value = re.sub(
