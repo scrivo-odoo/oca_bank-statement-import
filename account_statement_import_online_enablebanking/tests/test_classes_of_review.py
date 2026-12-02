@@ -320,6 +320,65 @@ class TestTheCallbackOfTheBank(FirmsCase, HttpCase):
         self.assertEqual(self.session_of(self.application), before)
 
 
+@tagged("post_install", "-at_install")
+class TestTheApplicationTakesTheCodeForASession(FirmsCase):
+    """What the return of the bank does to an application it has found: the code the bank returned becomes the stored session of that application.
+
+    A caller that has found the application by its own means (not by the `state` this module keeps, which a new consent or the end of the old one replaces or erases) takes the code the same way, and the
+    rule of the firms holds: whoever takes the code sees only the applications of the own firm.
+    """
+
+    SESSION_BODY = {"session_id": "new-session", "access": {"valid_until": "2099-01-01T00:00:00Z"}, "accounts": []}
+
+    def stored(self, application):
+        application.invalidate_recordset()
+        return application.sudo().session
+
+    def take(self, application, status=200):
+        """Take a code for the application; the answer of the bank is replaced. Returns what the method returned and the addresses the bank was asked."""
+        posted = []
+
+        def post(url, json=None, headers=None, timeout=None):
+            posted.append(url)
+            return SimpleNamespace(status_code=status, text="ok", json=lambda: dict(self.SESSION_BODY))
+
+        with mock.patch("requests.post", side_effect=post), mock.patch.object(
+            self.registry["enablebanking.application"], "_enablebanking_get_jwt_token", return_value="test-jwt"
+        ):
+            method = getattr(application, "_enablebanking_take_code", None)
+            self.assertIsNotNone(method, "the application has a method that takes the code the bank returned for a session")
+            return method("abc"), posted
+
+    def test_the_code_becomes_the_session_of_the_application_for_a_user_who_may_read_it_and_not_write_it(self):
+        application = self.application.with_user(self.accountant)
+        taken, posted = self.take(application)
+        self.assertEqual(taken["session_id"], "new-session")
+        self.assertEqual(len(posted), 1)
+        self.assertTrue(posted[0].endswith("/sessions"))
+        self.assertIn("new-session", self.stored(self.application))
+
+    def test_the_state_that_the_module_keeps_is_not_asked_at_all(self):
+        self.application._enablebanking_remember_state("replaced-by-a-new-consent")
+        self.application.enablebanking_state = False  # the end of the consent erases it
+        self.env.flush_all()
+        taken, posted = self.take(self.application.with_user(self.accountant))
+        self.assertEqual(taken["session_id"], "new-session")
+        self.assertEqual(len(posted), 1)
+        self.assertIn("new-session", self.stored(self.application))
+
+    def test_a_code_that_the_bank_refuses_stores_nothing(self):
+        before = self.application.session
+        with self.assertRaises(ValidationError):
+            self.take(self.application.with_user(self.accountant), status=400)
+        self.assertEqual(self.stored(self.application), before)
+
+    def test_the_application_of_another_firm_is_not_taken_for_a_user_of_this_one(self):
+        before = self.foreign.session
+        with self.assertRaises(AccessError):
+            self.take(self.foreign.with_user(self.accountant))
+        self.assertEqual(self.stored(self.foreign), before)
+
+
 # ---------------------------------------------------------------------------------------------------------------- F5
 @tagged("post_install", "-at_install")
 class TestAnEmptyOrAmbiguousChoiceIsARefusal(EnableBankingCase):
