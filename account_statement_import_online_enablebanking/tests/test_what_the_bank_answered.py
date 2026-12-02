@@ -15,6 +15,7 @@ consent has no end", "the application is not active"). The members a place needs
 and that the place really reads; a member the reference allows to be absent (the BIC of a bank, the IBAN, the uid and the name of an
 account, the dates and the reference of a transaction) is no reason to refuse an entry, and the pairs of the tests say so.
 """
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest import mock
 
@@ -65,7 +66,7 @@ class TestWhatTheBankAnswered(EnableBankingCase):
         """`call` is taken: an answer that is a refusal in words is a failure of the probe that names what was refused."""
         try:
             return call()
-        except ValidationError as refused:
+        except UserError as refused:  # a `ValidationError` is a `UserError`: every refusal in words is a failure here
             self.fail(f"{what} was refused: {refused}")
 
     @classmethod
@@ -89,7 +90,10 @@ class TestWhatTheBankAnswered(EnableBankingCase):
                 return aspsps
             raise AssertionError(url)
 
+        self.posted = []
+
         def post(url, json=None, headers=None, timeout=None):
+            self.posted.append(json)
             return auth
 
         return mock.patch("requests.get", side_effect=get), mock.patch("requests.post", side_effect=post)
@@ -218,13 +222,62 @@ class TestWhatTheBankAnswered(EnableBankingCase):
                 action = self.assertTaken(lambda: self.ask_for_a_consent(answered({"aspsps": [other, {"name": "Test ASPSP", "country": "LV", "maximum_consent_validity": 15552000}]})), f"the list with a bank of the country {country!r}")
                 self.assertEqual(action["url"], "https://bank.test/consent")
 
-    def test_the_bank_a_consent_is_asked_for_is_a_bank_with_its_name_and_its_term_whatever_its_country(self):
-        """The term is what is read of the bank when a consent starts: the country of the entry is not (the list is asked for the country of the application already)."""
+    def test_the_bank_a_consent_is_asked_for_is_found_by_its_name_and_its_country_together_and_an_entry_with_no_usable_country_is_not_it(self):
+        """A bank is a name and a country: the application names both, and the entry that gives no usable country is an answer that cannot be read, not a bank that is found."""
         for country in UNUSABLE_COUNTRIES:
             with self.subTest(country=repr(country)):
                 chosen = with_country({"name": "Test ASPSP", "maximum_consent_validity": 15552000}, country)
-                action = self.assertTaken(lambda: self.ask_for_a_consent(answered({"aspsps": [chosen]})), f"the bank of the country {country!r}")
+                self.assertRefused(lambda: self.ask_for_a_consent(answered({"aspsps": [chosen]})), "cannot read", "GET /aspsps", absent=("is not in the list of banks",))
+
+    def test_a_bank_of_the_same_name_that_gives_no_usable_country_is_not_the_bank_a_consent_is_asked_for(self):
+        """The class: one bank is a name and a country, so a second entry of the same name that gives no usable country cannot be taken for it, whichever comes first.
+
+        Expected from the inputs: the consent starts, and the term it asks for is the 180 days of the bank that names the country (less an hour), never the day of the twin.
+        """
+        healthy = {"name": "Test ASPSP", "country": "LV", "maximum_consent_validity": 15552000}
+        for country in UNUSABLE_COUNTRIES:
+            for first in ("healthy", "twin"):
+                with self.subTest(country=repr(country), first=first):
+                    twin = with_country({"name": "Test ASPSP", "maximum_consent_validity": 86400}, country)
+                    listed = [healthy, twin] if first == "healthy" else [twin, healthy]
+                    action = self.assertTaken(lambda: self.ask_for_a_consent(answered({"aspsps": listed})), f"the list with a twin of the country {country!r}")
+                    self.assertEqual(action["url"], "https://bank.test/consent")
+                    until = datetime.fromisoformat(self.posted[-1]["access"]["valid_until"])
+                    self.assertAlmostEqual((until - datetime.now(timezone.utc)).total_seconds(), 15552000 - 3600, delta=120)
+
+    def test_a_bank_that_writes_its_country_in_lower_case_or_padded_is_the_bank_of_that_country_and_a_bank_of_another_country_is_not(self):
+        """The country is compared as a code: two capitals once the blanks around them are taken off. A bank that writes `lv` or ` lv ` is a bank of Latvia, and one of another country is no bank of the application."""
+        for country in ("lv", " lv ", "LV"):
+            with self.subTest(country=country):
+                action = self.assertTaken(lambda: self.ask_for_a_consent(answered({"aspsps": [{"name": "Test ASPSP", "country": country, "maximum_consent_validity": 15552000}]})), f"the bank of the country {country!r}")
                 self.assertEqual(action["url"], "https://bank.test/consent")
+        with self.assertRaises(UserError) as caught:
+            self.ask_for_a_consent(answered({"aspsps": [{"name": "Test ASPSP", "country": "EE", "maximum_consent_validity": 15552000}]}))
+        self.assertIn("is not in the list of banks", str(caught.exception))
+
+    def test_two_entries_of_one_name_and_one_country_are_still_refused_when_a_consent_starts(self):
+        """The pair: a bank listed twice under its name and its country is ambiguous, and the term of the consent cannot be told."""
+        twice = [{"name": "Test ASPSP", "country": "LV", "maximum_consent_validity": 15552000}, {"name": "Test ASPSP", "country": "LV", "maximum_consent_validity": 86400}]
+        with self.assertRaises(UserError) as caught:
+            self.ask_for_a_consent(answered({"aspsps": twice}))
+        self.assertIn("is listed 2 times for LV", str(caught.exception))
+
+    def test_a_bank_of_the_same_name_that_gives_no_usable_country_is_not_the_bank_found_by_its_bic(self):
+        """The same class at the other place: the bank a BIC names is one of a name and a country, so a twin that gives no country is no second bank."""
+        healthy = {"name": "Test ASPSP", "country": "LV", "bic": "BANKLV22"}
+        for country in UNUSABLE_COUNTRIES:
+            for first in ("healthy", "twin"):
+                with self.subTest(country=repr(country), first=first):
+                    self.application.write({"aspsp_name": "not yet", "aspsp_country": False})
+                    twin = with_country({"name": "Test ASPSP", "bic": "BANKLV22"}, country)
+                    listed = [healthy, twin] if first == "healthy" else [twin, healthy]
+                    self.assertTaken(lambda: self.look_up_the_bank(answered({"aspsps": listed})), f"the list with a twin of the country {country!r}")
+                    self.assertEqual((self.application.aspsp_name, self.application.aspsp_country.code), ("Test ASPSP", "LV"))
+
+    def test_two_banks_of_one_bic_that_both_name_a_country_are_still_refused_when_a_bank_is_found_by_its_bic(self):
+        """The pair: banks of different names that share a BIC and give their countries are a real choice the owner makes by hand."""
+        listed = [{"name": "Test ASPSP", "country": "LV", "bic": "BANKLV22"}, {"name": "Other Bank", "country": "LV", "bic": "BANKLV22"}]
+        self.assertRefused(lambda: self.look_up_the_bank(answered({"aspsps": listed})), "2 banks of Enable Banking have the BIC BANKLV22", "Test ASPSP (LV)", "Other Bank (LV)")
 
     # ---------------------------------------------------------------------------- the application: the flags are said, not guessed
     def test_an_answer_about_the_application_that_names_no_flag_or_no_redirects_is_refused_and_a_flag_that_says_no_is_told_as_no(self):

@@ -242,6 +242,10 @@ class EnablebankingApplication(models.Model):
         # are a refusal, and the bank chosen earlier is neither kept nor replaced behind the owner's back.
         bic = bic.strip().upper()
         candidates = [a for a in aspsps if (a.get("bic") or "").strip().upper() == bic]
+        # A bank is a name and a country together: of the entries that carry the BIC, one that gives no usable country is no second bank beside one that does. When none gives a country,
+        # the first of them is read below and refused as an answer this module cannot read.
+        located = [a for a in candidates if self._enablebanking_of_kind(a.get("country"), str)]
+        candidates = located or candidates
         if not candidates:
             raise ValidationError(
                 self.env._(
@@ -377,18 +381,23 @@ class EnablebankingApplication(models.Model):
         if r.status_code != 200:
             raise ValidationError(self._enablebanking_error_text(r))
         listed = self._enablebanking_member(self._enablebanking_body(r, "GET /aspsps"), "aspsps", list, "GET /aspsps", fields=ASPSP_FIELDS)
+        # A bank is a name and a country together: the application names both, so an entry that gives no usable country cannot be the bank, however it is called.
         named = [aspsp for aspsp in listed if aspsp["name"] == self.aspsp_name]
-        if len(named) > 1:
+        matched = [aspsp for aspsp in named if self._enablebanking_of_kind(aspsp.get("country"), str) and aspsp["country"].strip().upper() == self.aspsp_country.code]
+        if len(matched) > 1:
             raise UserError(
                 self.env._(
                     "The bank %(bank)s is listed %(count)s times for %(country)s: the term of the consent cannot be told. "
                     "Check the ASPSP name and country of the application.",
                     bank=self.aspsp_name,
-                    count=len(named),
+                    count=len(matched),
                     country=self.aspsp_country.code,
                 )
             )
-        if not named:
+        if not matched:
+            # An entry of this name that names no country is an answer this module cannot read, not a bank that is missing.
+            for aspsp in named:
+                self._enablebanking_fields(aspsp, ASPSP_CHOSEN_FIELDS, "GET /aspsps", "aspsps")
             raise UserError(
                 self.env._(
                     "The bank %(bank)s is not in the list of banks of Enable Banking for %(country)s: get the ASPSP info again.",
@@ -397,8 +406,8 @@ class EnablebankingApplication(models.Model):
                 )
             )
         # The term is read from the one entry that names the bank: an entry that gives none is an answer this module cannot read, not a bank that is missing.
-        self._enablebanking_fields(named[0], {"maximum_consent_validity": int}, "GET /aspsps", "aspsps")
-        return timedelta(seconds=named[0]["maximum_consent_validity"]) - timedelta(hours=1)
+        self._enablebanking_fields(matched[0], {"maximum_consent_validity": int}, "GET /aspsps", "aspsps")
+        return timedelta(seconds=matched[0]["maximum_consent_validity"]) - timedelta(hours=1)
 
     def _enablebanking_authorize(self):
         """
