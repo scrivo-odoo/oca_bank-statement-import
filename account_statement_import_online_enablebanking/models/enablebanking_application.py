@@ -17,8 +17,11 @@ _logger = logging.getLogger(__name__)
 TEXTS = "texts"
 NUMBER = "number"
 
-#: What every bank of a list must carry for the places that read it: its name and its country (the reference calls both required). The BIC is not named: a bank may give none.
-ASPSP_FIELDS = {"name": str, "country": str}
+#: What every bank of a list must carry for the places that read it: its name (the reference calls it required; an entry with none could be the bank that is looked for). The BIC is not named: a bank may give none.
+#: The country is not named: no place reads it of a bank it does not choose, and one bank with no usable country must not make the whole list unreadable. A place that turns the bank it chose into an application
+#: judges the country of that bank alone (`ASPSP_CHOSEN_FIELDS`).
+ASPSP_FIELDS = {"name": str}
+ASPSP_CHOSEN_FIELDS = {"country": str}
 
 #: What every account of a session must carry: its currency (the reference calls it required, and the journal of the account is told by it). The IBAN, the uid and the name are not named: the reference lets an account leave them out.
 ACCOUNT_FIELDS = {"currency": str}
@@ -259,6 +262,8 @@ class EnablebankingApplication(models.Model):
                     aspsp_names=", ".join(f"{a.get('name')} ({a.get('country')})" for a in candidates),
                 )
             )
+        # The bank chosen becomes the application with its country, so its country is read, and a chosen bank that names none is an answer this module cannot read, not a bank with no country.
+        self._enablebanking_fields(candidates[0], ASPSP_CHOSEN_FIELDS, "GET /aspsps", "aspsps")
         self.aspsp_name = candidates[0].get("name")
         self.aspsp_country = self.env["res.country"].search(
             [("code", "=", candidates[0].get("country"))], limit=1

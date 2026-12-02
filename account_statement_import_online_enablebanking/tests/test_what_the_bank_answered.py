@@ -29,6 +29,15 @@ ACCESS = {"valid_until": "2099-01-01T00:00:00.000000Z"}
 NOT_ANSWERS = [{}, {"other": []}, [], "text", None, 3]
 """Bodies of a 200 that are not an object holding the member a place needs."""
 
+ABSENT = object()
+UNUSABLE_COUNTRIES = [ABSENT, None, True, 7, ["LV"], {"code": "LV"}, "", "   "]
+"""What an entry of the list may hold as the country of a bank without being a text that is not blank: the reference calls the country required, and the entries of the list that a place does not choose are not read for it."""
+
+
+def with_country(entry, country):
+    """`entry` with the country given, or with none when the country is `ABSENT`."""
+    return dict(entry) if country is ABSENT else {**entry, "country": country}
+
 
 def answered(body, status=200):
     return SimpleNamespace(status_code=status, text="answer", json=lambda: body)
@@ -51,6 +60,13 @@ class TestWhatTheBankAnswered(EnableBankingCase):
             self.assertIn(part, str(caught.exception))
         for part in absent:
             self.assertNotIn(part, str(caught.exception))
+
+    def assertTaken(self, call, what):
+        """`call` is taken: an answer that is a refusal in words is a failure of the probe that names what was refused."""
+        try:
+            return call()
+        except ValidationError as refused:
+            self.fail(f"{what} was refused: {refused}")
 
     @classmethod
     def setUpClass(cls):
@@ -163,7 +179,6 @@ class TestWhatTheBankAnswered(EnableBankingCase):
         for aspsps in (
             [{}],
             [{"maximum_consent_validity": 86400}],
-            [{"name": "Test ASPSP", "maximum_consent_validity": 86400}],
             [{"name": "Test ASPSP", "country": "LV"}],
             [{"name": "Test ASPSP", "country": "LV", "maximum_consent_validity": 0}],
             [{"name": "Test ASPSP", "country": "LV", "maximum_consent_validity": "long"}],
@@ -179,6 +194,37 @@ class TestWhatTheBankAnswered(EnableBankingCase):
         self.assertNotIn("cannot read", str(caught.exception))
         action = self.ask_for_a_consent(answered({"aspsps": [{"name": "Test ASPSP", "country": "LV", "maximum_consent_validity": 86400}]}))
         self.assertEqual(action["url"], "https://bank.test/consent")
+
+    # ------------------------------------------------------- the country of a bank is read of the bank a place chooses, and of no other
+    def test_a_bank_of_the_list_with_no_usable_country_is_no_reason_to_refuse_the_list_when_a_bank_is_found_by_its_bic(self):
+        for country in UNUSABLE_COUNTRIES:
+            with self.subTest(country=repr(country)):
+                self.application.write({"aspsp_name": "not yet", "aspsp_country": False})
+                other = with_country({"name": "Other Bank", "bic": "OTHRLV22"}, country)
+                self.assertTaken(lambda: self.look_up_the_bank(answered({"aspsps": [other, {"name": "Test ASPSP", "country": "LV", "bic": "BANKLV22"}]})), f"the list with a bank of the country {country!r}")
+                self.assertEqual((self.application.aspsp_name, self.application.aspsp_country.code), ("Test ASPSP", "LV"))
+
+    def test_the_bank_found_by_its_bic_names_a_usable_country_or_the_list_is_refused(self):
+        """The pair: the bank that is chosen becomes an application with its country, so a chosen bank with no usable country is an answer that cannot be read, and is not a bank with no country."""
+        for country in UNUSABLE_COUNTRIES:
+            with self.subTest(country=repr(country)):
+                chosen = with_country({"name": "Test ASPSP", "bic": "BANKLV22"}, country)
+                self.assertRefused(lambda: self.look_up_the_bank(answered({"aspsps": [chosen]})), "cannot read", "GET /aspsps", absent=("Could not find ASPSP info",))
+
+    def test_a_bank_of_the_list_with_no_usable_country_is_no_reason_to_refuse_the_list_when_a_consent_starts(self):
+        for country in UNUSABLE_COUNTRIES:
+            with self.subTest(country=repr(country)):
+                other = with_country({"name": "Other Bank", "maximum_consent_validity": 86400}, country)
+                action = self.assertTaken(lambda: self.ask_for_a_consent(answered({"aspsps": [other, {"name": "Test ASPSP", "country": "LV", "maximum_consent_validity": 15552000}]})), f"the list with a bank of the country {country!r}")
+                self.assertEqual(action["url"], "https://bank.test/consent")
+
+    def test_the_bank_a_consent_is_asked_for_is_a_bank_with_its_name_and_its_term_whatever_its_country(self):
+        """The term is what is read of the bank when a consent starts: the country of the entry is not (the list is asked for the country of the application already)."""
+        for country in UNUSABLE_COUNTRIES:
+            with self.subTest(country=repr(country)):
+                chosen = with_country({"name": "Test ASPSP", "maximum_consent_validity": 15552000}, country)
+                action = self.assertTaken(lambda: self.ask_for_a_consent(answered({"aspsps": [chosen]})), f"the bank of the country {country!r}")
+                self.assertEqual(action["url"], "https://bank.test/consent")
 
     # ---------------------------------------------------------------------------- the application: the flags are said, not guessed
     def test_an_answer_about_the_application_that_names_no_flag_or_no_redirects_is_refused_and_a_flag_that_says_no_is_told_as_no(self):
