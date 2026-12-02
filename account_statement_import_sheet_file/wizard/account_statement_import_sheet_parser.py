@@ -11,6 +11,7 @@ import itertools
 import logging
 import math
 import re
+import unicodedata
 from collections.abc import Iterable
 from datetime import datetime
 from decimal import Decimal
@@ -22,6 +23,34 @@ from odoo.exceptions import UserError
 from odoo.tools.mimetypes import MIMETYPE_HEAD_SIZE, guess_mimetype
 
 _logger = logging.getLogger(__name__)
+
+# One number inside a cell: digits 0-9 with separators, spaces or apostrophes between.
+AMOUNT_NUMBER = re.compile(r"[0-9](?:[0-9.,'’ ]*[0-9])?")
+# Format characters that show nothing: soft hyphen, zero width and direction marks,
+# word joiners, the byte order mark.
+AMOUNT_INVISIBLE = re.compile(r"[­​-‏‪-‮⁠-⁤⁦-⁩﻿]")
+# The pairs of quotes a value can be wrapped in, opening mark to closing mark.
+AMOUNT_QUOTES = {
+    '"': '"',
+    "'": "'",
+    "“": "”",
+    "‘": "’",
+    "’": "’",
+    "«": "»",
+}
+
+
+class AmountCellRefused(Exception):
+    """The cell does not show one number in a form the mapping names.
+
+    `unnamed` is set when the reason is a point or a comma the mapping does not name.
+    """
+
+    def __init__(self, reason, unnamed=False):
+        super().__init__(reason)
+        self.reason = reason
+        self.unnamed = unnamed
+
 
 try:
     from csv import reader
@@ -411,21 +440,122 @@ class AccountStatementImportSheetParser(models.TransientModel):
         return [transaction]
 
     @api.model
-    def _parse_decimal(self, value, mapping):
-        if isinstance(value, Decimal):
-            return float(value)
-        elif isinstance(value, float):
-            return value
-        thousands, decimal = mapping._get_float_separators()
-        # A point or a comma that the mapping does not name is not dropped
-        # silently: "40,50" read with the decimal point and no thousands
-        # separator would become 4050. The cleanup below joins every digit
-        # between the first and the last one, so exactly that span is checked
-        # and a currency mark around the number (e.g. "kr.") is ignored.
+    def _normalize_amount_cell(self, value):
+        """The cell as the eye reads it, written in one way.
+
+        NFKC turns the small and fullwidth forms of a plus, a minus, a comma and
+        a point, the no-break and thin spaces and the fullwidth digits into the
+        ordinary ones, and the digits of other scripts become 0-9. A character
+        that folds into a digit without being one (a superscript, a circled
+        number) is refused, not folded: "40,50²" is not 40,502. What shows
+        nothing (invisible format characters) goes, blank characters become
+        spaces, and what a spreadsheet or an export wraps around a value (a pair
+        of quotes, a formula that holds a text, the apostrophe Excel puts before
+        a text) is taken off. A wrapper that does not close stays and is refused.
+        """
+        folded = []
+        for char in value:
+            part = unicodedata.normalize("NFKC", char)
+            if (
+                part != char
+                and unicodedata.category(char) != "Nd"
+                and any(digit in "0123456789" for digit in part)
+            ):
+                raise AmountCellRefused(self._amount_cell_character_reason())
+            folded.append(part)
+        cell = "".join(
+            str(unicodedata.decimal(char)) if char.isdecimal() else char
+            for char in "".join(folded)
+        )
+        cell = "".join(" " if char.isspace() else char for char in cell)
+        cell = AMOUNT_INVISIBLE.sub("", cell).strip()
+        return self._unwrap_amount_cell(cell)
+
+    @api.model
+    def _unwrap_amount_cell(self, cell):
+        """The cell without what is wrapped around its value, once."""
+        if cell[:1] == "=":
+            inner = cell[1:].strip()
+            if AMOUNT_QUOTES.get(inner[:1]) == inner[-1:] and len(inner) > 1:
+                cell = inner
+        closing = AMOUNT_QUOTES.get(cell[:1])
+        if closing and len(cell) > 1 and cell[-1] == closing:
+            return cell[1:-1].strip()
+        if cell[:1] in ("'", "‘", "’"):
+            # The apostrophe Excel puts before a value it keeps as a text.
+            return cell[1:].strip()
+        return cell
+
+    @api.model
+    def _amount_cell_character_reason(self):
+        return self.env._(
+            "the cell holds a character that is not a digit, a sign, a separator "
+            "or a currency mark"
+        )
+
+    @api.model
+    def _split_amount_cell(self, cell, numbers):
+        """(is it negative, the text of the number) of a cell that shows one number.
+
+        What stands around the number is a currency mark (letters, currency signs,
+        spaces, a point) and at most one sign before the number. Anything else is
+        refused: nothing of the cell is dropped.
+        """
+        if len(numbers) > 1:
+            raise AmountCellRefused(self.env._("the cell holds more than one number"))
+        number = numbers[0]
+        before = cell[: number.start()]
+        after = cell[number.end() :]
+        signs = [char for char in before if char in "+-"]
+        if len(signs) > 1 or any(char in "+-" for char in after):
+            raise AmountCellRefused(
+                self.env._("the sign is not a minus or a plus before the number")
+            )
+        marks = before.replace("+", "").replace("-", "") + after
+        if not all(
+            char.isalpha() or char in " ." or unicodedata.category(char) == "Sc"
+            for char in marks
+        ):
+            raise AmountCellRefused(self._amount_cell_character_reason())
+        return signs == ["-"], number.group()
+
+    @api.model
+    def _split_amount_number(self, text, thousands, decimal):
+        """(digits of the integer part, digits of the decimals) of the text of a number.
+
+        The separators are the ones the mapping names, between groups of three digits
+        (the first group holds one to three), and the decimals separator stands once,
+        before digits only.
+        """
         unnamed = {".", ","} - {thousands, decimal}
-        number = re.search(r"\d.*\d|\d", value, re.DOTALL)
-        if number and any(char in unnamed for char in number.group()):
-            raise UserError(
+        if any(char in unnamed for char in text):
+            raise AmountCellRefused("", unnamed=True)
+        integer, fraction = (
+            (text.split(decimal, 1) + [""])[:2] if decimal else (text, "")
+        )
+        if fraction and not fraction.isdigit():
+            raise AmountCellRefused(
+                self.env._("a separator stands after the decimals separator")
+            )
+        groups = re.split(r"[^0-9]", integer)
+        if len(groups) > 1:
+            separators = {char for char in integer if not char.isdigit()}
+            if len(separators) > 1 or not all(groups):
+                raise AmountCellRefused(
+                    self.env._("the groups of digits are not separated alike")
+                )
+            if len(groups[0]) > 3 or any(len(group) != 3 for group in groups[1:]):
+                raise AmountCellRefused(
+                    self.env._(
+                        "a separator stands where the groups of three digits do not"
+                    )
+                )
+        return "".join(groups), fraction
+
+    @api.model
+    def _amount_cell_error(self, value, mapping, refusal):
+        if refusal.unnamed:
+            return UserError(
                 self.env._(
                     "The amount %(value)s has a point or a comma that the "
                     "mapping %(mapping)s does not name (thousands separator: "
@@ -437,24 +567,45 @@ class AccountStatementImportSheetParser(models.TransientModel):
                     decimal=mapping.float_decimal_sep,
                 )
             )
-        # Remove all characters except digits, thousands separator,
-        # decimal separator, and signs
-        value = re.sub(
-            r"[^\d\-+" + re.escape(thousands) + re.escape(decimal) + "]+", "", value
+        return UserError(
+            self.env._(
+                "The amount %(value)s cannot be read with the mapping "
+                "%(mapping)s: %(reason)s.",
+                value=value,
+                mapping=mapping.name,
+                reason=refusal.reason,
+            )
         )
-        # Values without digits (e.g. "-", used in some exports to indicate an empty
-        # amount) are not valid numbers: treat them as zero.
-        if not re.search(r"\d", value):
-            value = "0"
-        value = value.replace(thousands, "")
-        float_separator = "."
+
+    @api.model
+    def _parse_decimal(self, value, mapping):
+        if isinstance(value, Decimal):
+            return float(value)
+        elif isinstance(value, float):
+            return value
+        thousands, decimal = mapping._get_float_separators()
+        # The number is built only from what the cell shows in a form the mapping
+        # names: no character is dropped on the way, so none can change the amount.
+        try:
+            cell = self._normalize_amount_cell(value)
+            numbers = list(AMOUNT_NUMBER.finditer(cell))
+            if not numbers:
+                # Values without digits (e.g. "-", used in some exports to indicate
+                # an empty amount) are not valid numbers: treat them as zero.
+                return 0.0
+            negative, text = self._split_amount_cell(cell, numbers)
+            integer, fraction = self._split_amount_number(text, thousands, decimal)
+        except AmountCellRefused as refusal:
+            raise self._amount_cell_error(value, mapping, refusal) from None
         if decimal:
-            value = value.replace(decimal, float_separator)
+            amount = float(f"{integer}.{fraction or '0'}")
         else:
             journal = self.env["account.journal"].browse(
                 self.env.context.get("journal_id")
             )
             currency = journal.currency_id or journal.company_id.currency_id
             decimal_places = currency.decimal_places if currency else 2
-            value = value[:-decimal_places] + float_separator + value[-decimal_places:]
-        return float(value)
+            digits = integer.rjust(decimal_places + 1, "0")
+            cut = len(digits) - decimal_places
+            amount = float(f"{digits[:cut]}.{digits[cut:] or '0'}")
+        return -amount if negative and amount else amount
