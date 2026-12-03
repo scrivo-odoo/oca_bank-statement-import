@@ -4,6 +4,8 @@ import logging
 import os
 import uuid
 from datetime import datetime, timedelta, timezone
+from typing import Any, NamedTuple
+from urllib.parse import unquote, urlsplit
 
 import jwt as pyjwt
 import requests
@@ -17,8 +19,22 @@ _logger = logging.getLogger(__name__)
 TEXTS = "texts"
 NUMBER = "number"
 
-#: What every bank of a list must carry for the places that read it: its name and its country (the reference calls both required). The BIC is not named: a bank may give none.
-ASPSP_FIELDS = {"name": str, "country": str}
+#: What every bank of a list must carry for the places that read it: its name (the reference calls it required; an entry with none could be the bank that is looked for). The BIC is not named: a bank may give none.
+#: The country is not named: one bank with no usable country must not make the whole list unreadable. A place that turns the bank it chose into an application takes its country from the record
+#: (`_enablebanking_chosen`), and the record of a country that is no country of Odoo is empty.
+ASPSP_FIELDS = {"name": str}
+
+#: What is said of the country of a bank in a text when it is no country of Odoo: the text that came is read by nobody.
+UNREADABLE = "?"
+
+
+class Aspsp(NamedTuple):
+    """A bank of the list as the module reads it: the list leaves `_enablebanking_call` only in this form. `country` is a record of `res.country`, the empty one when the entry gives no country of Odoo."""
+
+    name: str
+    bic: str
+    country: Any
+    maximum_consent_validity: Any
 
 #: What every account of a session must carry: its currency (the reference calls it required, and the journal of the account is told by it). The IBAN, the uid and the name are not named: the reference lets an account leave them out.
 ACCOUNT_FIELDS = {"currency": str}
@@ -223,22 +239,21 @@ class EnablebankingApplication(models.Model):
                 )
             )
 
-        body = {"psu_type": self.psu_type, "country": self.company_id.country_code}
-        r = self._enablebanking_body(
-            requests.get(
-                f"{self.api_origin}/aspsps",
-                params=body,
-                headers=base_headers,
-                timeout=10,
-            ),
+        aspsps = self._enablebanking_call(
+            "GET",
+            "/aspsps",
             "GET /aspsps",
+            base_headers,
+            params={"psu_type": self.psu_type, "country": self.company_id.country_code},
         )
-
-        aspsps = self._enablebanking_member(r, "aspsps", list, "GET /aspsps", fields=ASPSP_FIELDS)
         # Banks of one group may share a BIC (the FAQ of Enable Banking says so): one match is a choice, none or several
         # are a refusal, and the bank chosen earlier is neither kept nor replaced behind the owner's back.
         bic = bic.strip().upper()
-        candidates = [a for a in aspsps if (a.get("bic") or "").strip().upper() == bic]
+        candidates = [a for a in aspsps if a.bic == bic]
+        # A bank is a name and a country together: of the entries that carry the BIC, one that gives no usable country is no second bank beside one that does. When none gives a country,
+        # the first of them is read below and refused as an answer this module cannot read.
+        located = [a for a in candidates if a.country]
+        candidates = located or candidates
         if not candidates:
             raise ValidationError(
                 self.env._(
@@ -246,7 +261,7 @@ class EnablebankingApplication(models.Model):
                     "Please check account type and your bank BIC. \n"
                     "Found ASPSPs: %(aspsp_names)s",
                     bic=bic,
-                    aspsp_names=", ".join(a.get("name") or "-" for a in aspsps),
+                    aspsp_names=", ".join(a.name for a in aspsps),
                 )
             )
         if len(candidates) > 1:
@@ -256,27 +271,20 @@ class EnablebankingApplication(models.Model):
                     "Set the ASPSP name and country of the application by hand.",
                     count=len(candidates),
                     bic=bic,
-                    aspsp_names=", ".join(f"{a.get('name')} ({a.get('country')})" for a in candidates),
+                    aspsp_names=", ".join(f"{a.name} ({a.country.code or UNREADABLE})" for a in candidates),
                 )
             )
-        self.aspsp_name = candidates[0].get("name")
-        self.aspsp_country = self.env["res.country"].search(
-            [("code", "=", candidates[0].get("country"))], limit=1
-        )
+        # The bank chosen becomes the application with its country, so its country is read, and a chosen bank that names none is an answer this module cannot read, not a bank with no country.
+        country = self._enablebanking_chosen(candidates[0], "GET /aspsps")
+        self.aspsp_name = candidates[0].name
+        self.aspsp_country = country
 
     def _enablebanking_get_basic_headers(self, jwt):
         base_headers = {"Authorization": f"Bearer {jwt}"}
 
         # Requesting application details
         # This doesn't really do anything but fetch and print the details
-        r = requests.get(
-            f"{self.api_origin}/application",
-            headers=base_headers,
-            timeout=10,
-        )
-        if r.status_code != 200:
-            raise ValidationError(self._enablebanking_error_text(r))
-        app = self._enablebanking_body(r, "GET /application")
+        app = self._enablebanking_call("GET", "/application", "GET /application", base_headers)
         self._enablebanking_fields(app, {"active": bool, "redirect_urls": TEXTS}, "GET /application")
 
         if not app["active"]:
@@ -363,27 +371,31 @@ class EnablebankingApplication(models.Model):
         the consent, the more rarely the owner has to go to the bank to renew it.
         """
         self.ensure_one()
-        r = requests.get(
-            f"{self.api_origin}/aspsps",
+        listed = self._enablebanking_call(
+            "GET",
+            "/aspsps",
+            "GET /aspsps",
+            headers,
             params={"country": self.aspsp_country.code, "psu_type": self.psu_type},
-            headers=headers,
-            timeout=10,
         )
-        if r.status_code != 200:
-            raise ValidationError(self._enablebanking_error_text(r))
-        listed = self._enablebanking_member(self._enablebanking_body(r, "GET /aspsps"), "aspsps", list, "GET /aspsps", fields=ASPSP_FIELDS)
-        named = [aspsp for aspsp in listed if aspsp["name"] == self.aspsp_name]
-        if len(named) > 1:
+        # A bank is a name and a country together: the application names both, so an entry that gives no usable country cannot be the bank, however it is called. The empty country of an entry and the empty
+        # country of an application are not the same country.
+        named = [aspsp for aspsp in listed if aspsp.name == self.aspsp_name]
+        matched = [aspsp for aspsp in named if aspsp.country and aspsp.country == self.aspsp_country]
+        if len(matched) > 1:
             raise UserError(
                 self.env._(
                     "The bank %(bank)s is listed %(count)s times for %(country)s: the term of the consent cannot be told. "
                     "Check the ASPSP name and country of the application.",
                     bank=self.aspsp_name,
-                    count=len(named),
+                    count=len(matched),
                     country=self.aspsp_country.code,
                 )
             )
-        if not named:
+        if not matched:
+            # An entry of this name that names no country is an answer this module cannot read, not a bank that is missing.
+            for aspsp in named:
+                self._enablebanking_chosen(aspsp, "GET /aspsps")
             raise UserError(
                 self.env._(
                     "The bank %(bank)s is not in the list of banks of Enable Banking for %(country)s: get the ASPSP info again.",
@@ -392,8 +404,10 @@ class EnablebankingApplication(models.Model):
                 )
             )
         # The term is read from the one entry that names the bank: an entry that gives none is an answer this module cannot read, not a bank that is missing.
-        self._enablebanking_fields(named[0], {"maximum_consent_validity": int}, "GET /aspsps", "aspsps")
-        return timedelta(seconds=named[0]["maximum_consent_validity"]) - timedelta(hours=1)
+        validity = matched[0].maximum_consent_validity
+        if not self._enablebanking_of_kind(validity, int):
+            raise ValidationError(self._enablebanking_unreadable("GET /aspsps", "aspsps", "maximum_consent_validity"))
+        return timedelta(seconds=validity) - timedelta(hours=1)
 
     def _enablebanking_authorize(self):
         """
@@ -416,16 +430,9 @@ class EnablebankingApplication(models.Model):
             "redirect_url": self.redirect_url,
             "psu_type": self.psu_type,
         }
-        r = requests.post(
-            f"{self.api_origin}/auth",
-            json=body,
-            headers=base_headers,
-            timeout=10,
-        )
-        if r.status_code != 200:
-            raise ValidationError(self._enablebanking_error_text(r))
+        answer = self._enablebanking_call("POST", "/auth", "POST /auth", base_headers, json=body)
         # The address is read first: a consent that gave no address is not started, and no state is kept for it.
-        url = self._enablebanking_member(self._enablebanking_body(r, "POST /auth"), "url", str, "POST /auth")
+        url = self._enablebanking_member(answer, "url", str, "POST /auth")
         self._enablebanking_remember_state(enablebanking_state)
         return {
             "type": "ir.actions.act_url",
@@ -452,11 +459,10 @@ class EnablebankingApplication(models.Model):
     def _enablebanking_open_session(self, auth_code, headers, send=None):
         """Exchange the code the bank returned for a session (POST /sessions) and return the session.
 
-        `send` is the function that posts the request, `requests.post` when not given.
+        `send` is the function that posts the request, `requests.post` when not given (the door of the module takes it).
         """
         self.ensure_one()
-        send = send or requests.post
-        r = send(f"{self.api_origin}/sessions", json={"code": auth_code}, headers=headers, timeout=10)
+        r = self._enablebanking_call("POST", "/sessions", "POST /sessions", headers, json={"code": auth_code}, send=send, answer=True)
         if r.status_code != 200:
             _logger.info("Enable Banking %s: the bank refused the code of the consent, status %s", self.application_id, r.status_code)
             raise ValidationError(self._enablebanking_error_text(r))
@@ -471,6 +477,54 @@ class EnablebankingApplication(models.Model):
             len(accounts),
         )
         return session
+
+    def _enablebanking_call(self, method, path, request_name, headers, *, params=None, json=None, timeout=10, send=None, answer=False):
+        """The one door of the module to the service: every request is made here (a probe refuses the name `requests` outside this function). `params` and `json` the caller did not give are not sent.
+
+        The answer is the body (`_enablebanking_body`), or the answer as it is when the caller reads the codes itself (`answer=True`). The list of banks is returned only as `Aspsp` records, whatever `answer` says and
+        however its address is written: it is judged by the request as it is prepared and by the address the answer came from.
+        """
+        self.ensure_one()
+        url = f"{self.api_origin}{path}"
+        sent = {name: value for name, value in (("params", params), ("json", json)) if value is not None}
+        try:
+            prepared = requests.Request(method, url, params=params, json=json, headers=headers).prepare().url
+        except requests.RequestException:  # the library would not send such an address either; a substitute for it is still called
+            prepared = url
+        send = send or {"GET": requests.get, "POST": requests.post}[method]
+        reply = send(url, headers=headers, timeout=timeout, **sent)
+        if self._enablebanking_names_the_list(prepared) or self._enablebanking_names_the_list(getattr(reply, "url", None)):
+            return self._enablebanking_aspsps_in(self._enablebanking_body(reply, request_name))
+        return reply if answer else self._enablebanking_body(reply, request_name)
+
+    @staticmethod
+    def _enablebanking_names_the_list(url):
+        """Whether an address is the one of the list of banks: its path, decoded and without the slashes at the end, ends in `/aspsps`."""
+        return isinstance(url, str) and unquote(urlsplit(url).path).rstrip("/").endswith("/aspsps")
+
+    def _enablebanking_aspsps_in(self, body):
+        """The banks of the body of an answer of the list as `Aspsp` records. The country of an entry is read here and nowhere else: by its code in capitals, blanks off; what is no code of Odoo is the empty record."""
+        listed = self._enablebanking_member(body, "aspsps", list, "GET /aspsps", fields=ASPSP_FIELDS)
+        nothing = self.env["res.country"]
+        by_code = {country.code: country for country in nothing.get_all()}
+        banks = []
+        for entry in listed:
+            country, bic = entry.get("country"), entry.get("bic")
+            banks.append(
+                Aspsp(
+                    name=entry["name"],
+                    bic=bic.strip().upper() if isinstance(bic, str) else "",
+                    country=by_code.get(country.strip().upper(), nothing) if isinstance(country, str) else nothing,
+                    maximum_consent_validity=entry.get("maximum_consent_validity"),
+                )
+            )
+        return banks
+
+    def _enablebanking_chosen(self, aspsp, request_name):
+        """The country of the bank a place chooses: a bank whose country cannot be read is an answer this module cannot read, not a bank with no country."""
+        if not aspsp.country:
+            raise ValidationError(self._enablebanking_unreadable(request_name, "aspsps", "country"))
+        return aspsp.country
 
     def _enablebanking_take_code(self, auth_code):
         """Take the code the bank returned for a session and store the session on this application; return the session.

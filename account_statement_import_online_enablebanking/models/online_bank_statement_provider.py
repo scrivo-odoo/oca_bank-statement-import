@@ -5,8 +5,6 @@ from collections import Counter
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 
-import requests
-
 from odoo import api, fields, models
 from odoo.exceptions import UserError, ValidationError
 
@@ -218,11 +216,14 @@ class OnlineBankStatementProviderEnablebanking(models.Model):
         while True:
             if continuation_key:
                 query["continuation_key"] = continuation_key
-            r = requests.get(
-                f"{enablebanking.api_origin}/accounts/{account_uid}/transactions",
+            r = enablebanking._enablebanking_call(
+                "GET",
+                f"/accounts/{account_uid}/transactions",
+                "GET /accounts/{uid}/transactions",
+                base_headers,
                 params=query,
-                headers=base_headers,
                 timeout=30,
+                answer=True,
             )
             resp_data = self._enablebanking_transactions_page(r)
             raw_transactions += resp_data["transactions"]
