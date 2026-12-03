@@ -1,5 +1,3 @@
-import json
-
 import werkzeug
 
 from odoo import http
@@ -24,11 +22,7 @@ class EnableBankingController(http.Controller):
                 )
             )
 
-        jwt = enablebanking._enablebanking_get_jwt_token()
-        session = enablebanking._enablebanking_open_session(auth_code, {"Authorization": f"Bearer {jwt}"})
-
-        # An accountant reads the application but does not write it; storing the session is this callback's job.
-        enablebanking.sudo().session = json.dumps(session)
+        enablebanking._enablebanking_take_code(auth_code)
 
         action = request.env.ref("account.action_account_journal_form")
         base_url = request.env["ir.config_parameter"].sudo().get_str("web.base.url")

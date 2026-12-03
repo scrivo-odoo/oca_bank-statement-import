@@ -467,8 +467,9 @@ class EnablebankingApplication(models.Model):
             _logger.info("Enable Banking %s: the bank refused the code of the consent, status %s", self.application_id, r.status_code)
             raise ValidationError(self._enablebanking_error_text(r))
         session = self._enablebanking_body(r, "POST /sessions")
-        # The end of the consent is read from the session whenever the application is shown: a session that names none is no consent that has ended, it is an answer this module cannot read.
-        self._enablebanking_fields(session, {"access.valid_until": str}, "POST /sessions")
+        # The end of the consent is read from the session whenever the application is shown: a session that names none is no consent that has ended, it is an answer this module cannot read. The same holds for the number
+        # of the session: it is what `DELETE /sessions/<id>` and `GET /sessions/<id>` need, and a consent kept without it can be shown and cannot be ended at the bank or looked at.
+        self._enablebanking_fields(session, {"access.valid_until": str, "session_id": str}, "POST /sessions")
         accounts = self._enablebanking_member(session, "accounts", list, "POST /sessions", fields=ACCOUNT_FIELDS)
         _logger.info(
             "Enable Banking %s: a new session with %s account(s) has been created",
@@ -524,6 +525,18 @@ class EnablebankingApplication(models.Model):
         if not aspsp.country:
             raise ValidationError(self._enablebanking_unreadable(request_name, "aspsps", "country"))
         return aspsp.country
+
+    def _enablebanking_take_code(self, auth_code):
+        """Take the code the bank returned for a session and store the session on this application; return the session.
+
+        This is all the return of the bank does to an application it has found, so a caller that found the application by its own means (not by `enablebanking_state`, which a new consent replaces and
+        the end of a consent erases) takes the code the same way and does not repeat the steps. An accountant reads the application but does not write it; storing the session is this method's job.
+        """
+        self.ensure_one()
+        jwt = self._enablebanking_get_jwt_token()
+        session = self._enablebanking_open_session(auth_code, {"Authorization": f"Bearer {jwt}"})
+        self.sudo().session = json.dumps(session)
+        return session
 
     @api.model
     def _enablebanking_body(self, answer, request_name):

@@ -4,6 +4,8 @@
 # Copyright 2016-2017 Tecnativa - Pedro M. Baeza
 # License AGPL-3.0 or later (http://www.gnu.org/licenses/agpl).
 
+import re
+
 import dateutil.parser
 
 from odoo import api, models
@@ -16,6 +18,25 @@ class AccountStatementImport(models.TransientModel):
     @api.model
     def _check_qif(self, data_file):
         return data_file.strip().startswith(b"!Type:")
+
+    @api.model
+    def _parse_qif_amount(self, text):
+        """Read the amount of a T line: a point for decimals, a comma only
+        between groups of three digits. Any other comma is not dropped silently:
+        "40,50" would become 4050.
+        """
+        if not re.fullmatch(
+            r"[+-]?(?=\.?\d)(?:\d{1,3}(?:,\d{3})+|\d*)(?:\.\d*)?", text
+        ):
+            raise UserError(
+                self.env._(
+                    "The amount %(amount)s is not written the way a QIF file "
+                    "writes it: a point for the decimals and a comma only between "
+                    "groups of three digits.",
+                    amount=text,
+                )
+            )
+        return float(text.replace(",", ""))
 
     def _parse_file(self, data_file):
         if not self._check_qif(data_file):
@@ -45,8 +66,9 @@ class AccountStatementImport(models.TransientModel):
                         line[1:], fuzzy=True
                     ).date()
                 elif line[0] == "T":  # Total amount
-                    total += float(line[1:].replace(",", ""))
-                    vals_line["amount"] = float(line[1:].replace(",", ""))
+                    amount = self._parse_qif_amount(line[1:])
+                    total += amount
+                    vals_line["amount"] = amount
                 elif line[0] == "N":  # Check number
                     vals_line["ref"] = line[1:]
                 elif line[0] == "P":  # Payee: the counterparty
@@ -95,9 +117,7 @@ class AccountStatementImport(models.TransientModel):
         # Since QIF doesn't provide account numbers (normal behaviour is to
         # provide 'account_number', which the generic module uses to find
         # the partner), we have to find res.partner through the name
-        if not self.statement_file or not self._check_qif(
-            self.statement_file.content
-        ):
+        if not self.statement_file or not self._check_qif(self.statement_file.content):
             return res
         partner_obj = self.env["res.partner"]
         for statement in res:
