@@ -32,6 +32,8 @@ NOT_ANSWERS = [{}, {"other": []}, [], "text", None, 3]
 
 ABSENT = object()
 UNUSABLE_COUNTRIES = [ABSENT, None, True, 7, ["LV"], {"code": "LV"}, "", "   "]
+UNKNOWN_CODES = ["ZZ", "XX", "LVA", "L V"]
+"""Texts that are the country of a bank to nobody: no `res.country` of Odoo has such a code. The entry gives a country that is a text that is not blank, and the country is still not usable."""
 """What an entry of the list may hold as the country of a bank without being a text that is not blank: the reference calls the country required, and the entries of the list that a place does not choose are not read for it."""
 
 
@@ -330,3 +332,87 @@ class TestWhatTheBankAnswered(EnableBankingCase):
                 self.assertRefused(lambda: provider._enablebanking_transactions_page(answered({"transactions": [full, transaction]})), "cannot read", "transactions")
         bare = {"transaction_amount": {"currency": "EUR", "amount": "1.00"}, "credit_debit_indicator": "CRDT", "status": "BOOK"}  # the reference lets a transaction give no reference, no dates, no parties
         self.assertEqual(provider._enablebanking_transactions_page(answered({"transactions": [full, bare]}))["transactions"], [full, bare])
+
+    # ------------------------------------------------------------- one door for the country of a bank: a text that is no code of Odoo, and a code written in another way
+    def test_a_bank_of_the_same_bic_that_names_a_code_odoo_does_not_know_is_no_second_bank_beside_one_that_names_a_country(self):
+        """A bank is a name and a country, and a country that Odoo has no code for is no country. Expected from the inputs: the bank of Latvia is the one chosen, whichever entry comes first."""
+        healthy = {"name": "Test ASPSP", "country": "LV", "bic": "BANKLV22"}
+        for country in UNKNOWN_CODES:
+            for first in ("healthy", "twin"):
+                with self.subTest(country=country, first=first):
+                    twin = {"name": "Twin Bank", "country": country, "bic": "BANKLV22"}
+                    self.application.write({"aspsp_name": "not yet", "aspsp_country": False})
+                    self.assertTaken(lambda: self.look_up_the_bank(answered({"aspsps": [healthy, twin] if first == "healthy" else [twin, healthy]})), f"the list with a twin of the code {country!r}")
+                    self.assertEqual((self.application.aspsp_name, self.application.aspsp_country.code), ("Test ASPSP", "LV"))
+
+    def test_the_only_bank_of_the_bic_that_names_a_code_odoo_does_not_know_is_an_answer_that_cannot_be_read_and_writes_no_country(self):
+        """The pair: the bank that is chosen becomes an application with its country; a code that is no country of Odoo is not read as a bank with no country, and the application keeps what it had."""
+        for country in UNKNOWN_CODES:
+            with self.subTest(country=country):
+                self.application.write({"aspsp_name": "not yet", "aspsp_country": False})
+                chosen = {"name": "Test ASPSP", "country": country, "bic": "BANKLV22"}
+                self.assertRefused(lambda: self.look_up_the_bank(answered({"aspsps": [chosen]})), "cannot read", "GET /aspsps", absent=("Could not find ASPSP info",))
+                self.assertFalse(self.application.aspsp_country)
+                self.assertEqual(self.application.aspsp_name, "not yet")
+
+    def test_a_bank_that_writes_its_country_in_lower_case_or_padded_is_found_by_its_bic_as_the_bank_of_that_country(self):
+        """The code is read the same way on every road: the blanks around it off, in capitals. The pair: another real country is that country, and the application gets the record of Odoo for it."""
+        for country, code in (("lv", "LV"), (" lv ", "LV"), ("LV", "LV"), ("\tLv\n", "LV"), ("ee", "EE")):
+            with self.subTest(country=country):
+                self.application.write({"aspsp_name": "not yet", "aspsp_country": False})
+                chosen = {"name": "Test ASPSP", "country": country, "bic": "BANKLV22"}
+                self.assertTaken(lambda: self.look_up_the_bank(answered({"aspsps": [chosen]})), f"the bank of the country {country!r}")
+                self.assertEqual((self.application.aspsp_name, self.application.aspsp_country.code), ("Test ASPSP", code))
+
+    def test_a_bank_of_the_same_name_that_names_a_code_odoo_does_not_know_is_not_the_bank_a_consent_is_asked_for(self):
+        healthy = {"name": "Test ASPSP", "country": "LV", "maximum_consent_validity": 15552000}
+        for country in UNKNOWN_CODES:
+            for first in ("healthy", "twin"):
+                with self.subTest(country=country, first=first):
+                    twin = {"name": "Test ASPSP", "country": country, "maximum_consent_validity": 86400}
+                    action = self.assertTaken(lambda: self.ask_for_a_consent(answered({"aspsps": [healthy, twin] if first == "healthy" else [twin, healthy]})), f"the list with a twin of the code {country!r}")
+                    self.assertEqual(action["url"], "https://bank.test/consent")
+                    until = datetime.fromisoformat(self.posted[-1]["access"]["valid_until"])
+                    self.assertAlmostEqual((until - datetime.now(timezone.utc)).total_seconds(), 15552000 - 3600, delta=120)
+
+    def test_the_only_entry_of_the_bank_that_names_a_code_odoo_does_not_know_is_an_answer_that_cannot_be_read_when_a_consent_starts(self):
+        for country in UNKNOWN_CODES:
+            with self.subTest(country=country):
+                chosen = {"name": "Test ASPSP", "country": country, "maximum_consent_validity": 15552000}
+                self.assertRefused(lambda: self.ask_for_a_consent(answered({"aspsps": [chosen]})), "cannot read", "GET /aspsps", absent=("is not in the list of banks",))
+
+    # ------------------------------------------------------------- an entry the module cannot read is told as that, beside any other entry
+    def test_an_entry_of_the_name_that_names_a_known_other_country_is_a_bank_that_is_not_in_the_list_and_is_no_answer_that_cannot_be_read(self):
+        """The pair of the next probe: another country that Odoo knows says where the bank is, so the bank of this country is not in the list."""
+        with self.assertRaises(UserError) as caught:
+            self.ask_for_a_consent(answered({"aspsps": [{"name": "Test ASPSP", "country": "DE", "maximum_consent_validity": 15552000}]}))
+        self.assertIn("is not in the list of banks", str(caught.exception))
+        self.assertNotIn("cannot read", str(caught.exception))
+
+    def test_an_entry_of_the_name_whose_country_cannot_be_read_is_an_answer_that_cannot_be_read_even_beside_an_entry_of_another_known_country(self):
+        """The entry may be the bank that is looked for, so "the bank is not in the list" would be untrue; the entry of another known country does not say it is not."""
+        for country in UNKNOWN_CODES:
+            for first in ("unreadable", "other"):
+                with self.subTest(country=country, first=first):
+                    unreadable = {"name": "Test ASPSP", "country": country, "maximum_consent_validity": 15552000}
+                    other = {"name": "Test ASPSP", "country": "DE", "maximum_consent_validity": 86400}
+                    listed = [unreadable, other] if first == "unreadable" else [other, unreadable]
+                    self.assertRefused(lambda: self.ask_for_a_consent(answered({"aspsps": listed})), "cannot read", "GET /aspsps", absent=("is not in the list of banks",))
+
+    def test_banks_of_one_bic_whose_countries_cannot_be_read_are_told_with_a_question_mark_and_banks_whose_countries_can_are_told_with_them(self):
+        """A country that is no country of Odoo is shown as `?`, never as the text that came: the text that came is read by nobody. The pair: two banks of Latvia are shown with `LV`."""
+        for countries in (("ZZ", "ZZ"), ("ZZ", "XX"), ("", None)):
+            with self.subTest(countries=countries):
+                listed = [{"name": "Test ASPSP", "country": countries[0], "bic": "BANKLV22"}, {"name": "Other Bank", "country": countries[1], "bic": "BANKLV22"}]
+                self.assertRefused(lambda: self.look_up_the_bank(answered({"aspsps": listed})), "2 banks of Enable Banking have the BIC BANKLV22", "Test ASPSP (?)", "Other Bank (?)", absent=("ZZ", "XX", "None"))
+        listed = [{"name": "Test ASPSP", "country": "LV", "bic": "BANKLV22"}, {"name": "Other Bank", "country": "lv", "bic": "BANKLV22"}]
+        self.assertRefused(lambda: self.look_up_the_bank(answered({"aspsps": listed})), "Test ASPSP (LV)", "Other Bank (LV)", absent=("?",))
+
+    def test_an_application_with_no_country_does_not_take_an_entry_whose_country_cannot_be_read_for_its_bank_and_no_consent_is_asked(self):
+        """Nothing is the same as nothing: an application with no country and an entry with no readable country are not one bank. Written with the code of the lookup, so it is green before it."""
+        self.application.write({"aspsp_country": False})
+        for country in UNKNOWN_CODES:
+            with self.subTest(country=country):
+                with self.assertRaises(UserError):
+                    self.ask_for_a_consent(answered({"aspsps": [{"name": "Test ASPSP", "country": country, "maximum_consent_validity": 15552000}]}))
+                self.assertEqual(self.posted, [], "a consent was asked for a bank that is not the bank of the application")
