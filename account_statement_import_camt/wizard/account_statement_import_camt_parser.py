@@ -3,12 +3,16 @@
 # Copyright 2013-2016 Therp BV <https://therp.nl>
 # Copyright 2017 Open Net Sàrl
 # License AGPL-3.0 or later (https://www.gnu.org/licenses/agpl.html).
+import logging
+import math
 import re
 
 from lxml import etree
 
 from odoo import models
 from odoo.exceptions import UserError
+
+_logger = logging.getLogger(__name__)
 
 RE_CAMT = re.compile(r"(^urn:iso:std:iso:20022:tech:xsd:camt." r"|^ISO:camt.)")
 # Message elements of camt.052, camt.053 and camt.054 under the Document root.
@@ -21,17 +25,84 @@ class AccountStatementImportCamtParser(models.AbstractModel):
     _name = "account.statement.import.camt.parser"
     _description = "Account Bank Statement Import CAMT parser"
 
+    def _credit_debit_sign(self, ns, node):
+        """-1 for a debit, 1 otherwise: the indicator of the node, or of the entry above a TxDtls."""
+        sign_node = node.xpath("ns:CdtDbtInd", namespaces={"ns": ns})
+        if not sign_node:
+            sign_node = node.xpath("../../ns:CdtDbtInd", namespaces={"ns": ns})
+        return -1 if sign_node and sign_node[0].text == "DBIT" else 1
+
+    def parse_instructed_amount(self, ns, node, entry_currency):
+        """Currency and amount of the payment as the bank named them (``AmtDtls/InstdAmt``).
+
+        Returns the values of the line (``foreign_currency_id`` and ``amount_currency``,
+        signed like ``amount``), or ``{}`` when the bank named no other currency and
+        amount: nothing is worked out from an exchange rate (``CcyXchg``), because
+        an amount the bank did not state would look like one it did. Only an active
+        currency is taken: Odoo refuses to post a line in an inactive one, and that
+        would refuse the whole statement, so the line comes without the pair and
+        the log says which currency the book would have to switch on.
+        """
+        amount_node = node.xpath("./ns:AmtDtls/ns:InstdAmt/ns:Amt", namespaces={"ns": ns})
+        if not amount_node:
+            return {}
+        code = amount_node[0].get("Ccy")
+        try:
+            amount = float(amount_node[0].text)
+        except (TypeError, ValueError):
+            return {}
+        # `float()` reads NaN, the infinities and a number too big for a float: none is an amount of money.
+        if not code or not math.isfinite(amount) or not amount or code == entry_currency:
+            return {}
+        currency = self.env["res.currency"].search([("name", "=", code)], limit=1)
+        if not currency:
+            _logger.info(
+                "The bank named the currency %s, which is unknown or not active in "
+                "this book: the line comes without the original currency.",
+                code,
+            )
+            return {}
+        return {
+            "foreign_currency_id": currency.id,
+            "amount_currency": self._credit_debit_sign(ns, node) * abs(amount),
+        }
+
+    def _drop_pair_that_contradicts_the_line(self, transaction):
+        """Keep the original currency and amount on a line only when they agree with the line.
+
+        Both amounts must be finite and the amount in the currency must have the sign of the amount of the
+        line. The amount of the line comes from the entry and the original amount from its transaction, and
+        they can disagree (an entry that says a debit, its only transaction a credit): a line signed one way
+        in euro and the other in dollars is no payment, and Odoo refuses to post it, which would refuse the
+        whole statement. Such a line comes without the pair and the statement is accepted.
+        """
+        original = transaction.get("amount_currency")
+        if original is None:
+            return
+        amount = transaction["amount"]
+        agrees = (
+            math.isfinite(amount)
+            and math.isfinite(original)
+            and amount != 0
+            and original != 0
+            and (amount > 0) == (original > 0)
+        )
+        if not agrees:
+            transaction.pop("foreign_currency_id", None)
+            transaction.pop("amount_currency", None)
+            _logger.info(
+                "The original amount %s of an entry of %s does not agree with it: "
+                "the line comes without the original currency.",
+                original,
+                amount,
+            )
+
     def parse_amount(self, ns, node):
         """Parse element that contains Amount and CreditDebitIndicator."""
         if node is None:
             return 0.0
-        sign = 1
+        sign = self._credit_debit_sign(ns, node)
         amount = 0.0
-        sign_node = node.xpath("ns:CdtDbtInd", namespaces={"ns": ns})
-        if not sign_node:
-            sign_node = node.xpath("../../ns:CdtDbtInd", namespaces={"ns": ns})
-        if sign_node and sign_node[0].text == "DBIT":
-            sign = -1
         amount_node = node.xpath("ns:Amt", namespaces={"ns": ns})
         if not amount_node:
             amount_node = node.xpath(
@@ -285,6 +356,9 @@ class AccountStatementImportCamtParser(models.AbstractModel):
         amount = self.parse_amount(ns, node)
         if amount != 0.0:
             transaction["amount"] = amount
+        entry_currency = node.xpath("string(./ns:Amt/@Ccy)", namespaces={"ns": ns})
+        if amount != 0.0:
+            transaction.update(self.parse_instructed_amount(ns, node, entry_currency))
         self.add_value_from_node(
             ns,
             node,
@@ -365,6 +439,12 @@ class AccountStatementImportCamtParser(models.AbstractModel):
                 transaction["amount"] == 0.0 and details_amount != 0.0
             ):
                 transaction["amount"] = details_amount
+                # The original amount of the whole entry is not that of one part of it.
+                transaction.pop("foreign_currency_id", None)
+                transaction.pop("amount_currency", None)
+            transaction.update(
+                self.parse_instructed_amount(ns, details_node, entry_currency)
+            )
             self.generate_narration(transaction)
             yield transaction
 
@@ -462,6 +542,8 @@ class AccountStatementImportCamtParser(models.AbstractModel):
         used_ids = set()
         for entry_index, entry_node in enumerate(entry_nodes, start=1):
             entry_transactions = list(self.parse_entry(ns, entry_node))
+            for transaction in entry_transactions:
+                self._drop_pair_that_contradicts_the_line(transaction)
             entry_id = self._get_entry_import_id(
                 ns, entry_node, result.get("name"), entry_index, used_ids
             )
