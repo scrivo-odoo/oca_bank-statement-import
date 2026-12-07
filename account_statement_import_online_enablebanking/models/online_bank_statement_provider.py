@@ -1,6 +1,7 @@
 import hashlib
 import json
 import logging
+import math
 from collections import Counter
 from datetime import date, datetime, timedelta
 from decimal import Decimal
@@ -353,16 +354,17 @@ class OnlineBankStatementProviderEnablebanking(models.Model):
         else:
             payment_ref = "-"
 
+        amount = float(transaction.get("transaction_amount").get("amount")) * multiplier
         vals = {
             "sequence": sequence,
             "date": self._enablebanking_line_date(transaction),
             "payment_ref": payment_ref,
             "ref": ref,
-            "amount": float(transaction.get("transaction_amount").get("amount"))
-            * multiplier,  # TODO: currency
+            "amount": amount,
             "account_number": counterparty_iban,
             "partner_name": partner_name,
             "narration": remittance_information,
+            **self._enablebanking_original_amount(transaction, amount, multiplier),
         }
 
         # The partner is the one with exactly this name. A name of two partners does not name either of them: the line comes
@@ -379,6 +381,41 @@ class OnlineBankStatementProviderEnablebanking(models.Model):
                 )
 
         return vals
+
+    def _enablebanking_original_amount(self, transaction, line_amount, multiplier):
+        """Currency and amount of the payment as the bank named them (`exchange_rate.instructed_amount`), as values of the line; `line_amount` is the amount the line itself gets.
+
+        `{}` when the bank named no other currency and amount: a rate alone is not taken for one (the answer gives the currency
+        of the rate but not its direction), because an amount the bank did not state would look like one it did. Only an active
+        currency is taken: Odoo refuses to post a line in an inactive one, and that would refuse the whole pull, so the line comes
+        without the pair and the log says which currency the book would have to switch on.
+        """
+        exchange = transaction.get("exchange_rate")
+        instructed = exchange.get("instructed_amount") if isinstance(exchange, dict) else None
+        if not isinstance(instructed, dict):
+            return {}
+        code = instructed.get("currency")
+        try:
+            amount = Decimal(str(instructed.get("amount")))
+        except ArithmeticError:
+            return {}
+        if not code or not amount.is_finite() or amount == 0 or code == transaction["transaction_amount"].get("currency"):
+            return {}
+        original = float(abs(amount)) * multiplier
+        # The pair stays only when it agrees with the line: both amounts are finite (a Decimal too big for a float is not) and have the same sign. An amount that goes against the direction of the line
+        # (the API gives it unsigned) makes the line one way in euro and the other in the original currency, and Odoo refuses to post that, which would refuse the whole pull.
+        if not (math.isfinite(line_amount) and math.isfinite(original) and line_amount != 0 and (line_amount > 0) == (original > 0)):
+            return {}
+        currency = self.env["res.currency"].search([("name", "=", code)], limit=1)
+        if not currency:
+            _logger.info(
+                "Enable Banking %s: the bank named the currency %s, which is unknown or not active in this book: the line %s comes without the original currency",
+                self.journal_id.display_name,
+                code,
+                transaction.get("entry_reference") or "-",
+            )
+            return {}
+        return {"foreign_currency_id": currency.id, "amount_currency": original}
 
     def _enablebanking_line_date(self, transaction):
         """The day of a line: the day the money moved (value date); the booking date when the bank gives no value date or an
