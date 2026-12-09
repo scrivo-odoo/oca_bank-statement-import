@@ -3,12 +3,17 @@
 # Copyright 2013-2016 Therp BV <https://therp.nl>
 # Copyright 2017 Open Net Sàrl
 # License AGPL-3.0 or later (https://www.gnu.org/licenses/agpl.html).
+import logging
+import math
 import re
 
 from lxml import etree
 
 from odoo import models
 from odoo.exceptions import UserError
+from odoo.tools import float_compare
+
+_logger = logging.getLogger(__name__)
 
 RE_CAMT = re.compile(r"(^urn:iso:std:iso:20022:tech:xsd:camt." r"|^ISO:camt.)")
 # Message elements of camt.052, camt.053 and camt.054 under the Document root.
@@ -21,25 +26,129 @@ class AccountStatementImportCamtParser(models.AbstractModel):
     _name = "account.statement.import.camt.parser"
     _description = "Account Bank Statement Import CAMT parser"
 
+    def _credit_debit_sign(self, ns, node):
+        """-1 for a debit, 1 otherwise: the indicator of the node, or of the entry above a TxDtls."""
+        sign_node = node.xpath("ns:CdtDbtInd", namespaces={"ns": ns})
+        if not sign_node:
+            sign_node = node.xpath("../../ns:CdtDbtInd", namespaces={"ns": ns})
+        return -1 if sign_node and sign_node[0].text == "DBIT" else 1
+
+    def _book(self):
+        """What the book says about currencies, read once for a statement: the active ones by code, and whether it works with several."""
+        return {
+            "currencies": {c.name: c.id for c in self.env["res.currency"].search([])},
+            "several": self.env.user.has_group("base.group_multi_currency"),
+        }
+
+    def _original_amount_nodes(self, entry, details=None, entry_too=False):
+        """The (node, getter) pairs the original amount is read from, in the order they are tried.
+
+        A transaction is read by ``InstdAmt``, ``TxAmt`` and its own ``Amt`` (the entry is read only
+        when there is no transaction). ``entry_too`` adds ``InstdAmt`` and ``TxAmt`` of the entry after them, for the one
+        transaction that is the whole entry.
+        """
+        if details is None:
+            return [(entry, "InstdAmt"), (entry, "TxAmt"), (entry, "Amt")]
+        nodes = [(details, "InstdAmt"), (details, "TxAmt"), (details, "Amt")]
+        if entry_too:
+            nodes += [(entry, "InstdAmt"), (entry, "TxAmt")]
+        return nodes
+
+    def _original_amount_values(self, ns, node, code, text, statement_currency, book):
+        """The values of a line for an amount of `text` in `code`, or ``{}`` when the pair cannot stay on the line.
+
+        It cannot when there is no code or no finite amount, when the code is the currency of the statement (the journal's),
+        when the book works with one currency, or when the currency is unknown or not active: Odoo refuses a line in such a
+        currency and that would refuse the whole statement.
+        """
+        try:
+            amount = float(text)
+        except (TypeError, ValueError):
+            return {}
+        # `float()` reads NaN, the infinities and a number too big for a float: none is an amount of money.
+        if not code or not math.isfinite(amount) or not amount or code == statement_currency:
+            return {}
+        if not book["several"]:
+            return {}
+        currency_id = book["currencies"].get(code)
+        if not currency_id:
+            _logger.info(
+                "The bank named the currency %s, which is unknown or not active in "
+                "this book: the line comes without the original currency.",
+                code,
+            )
+            return {}
+        return {
+            "foreign_currency_id": currency_id,
+            "amount_currency": self._credit_debit_sign(ns, node) * abs(amount),
+        }
+
+    def parse_original_amount(self, ns, candidates, statement_currency, book):
+        """Currency and amount of the payment as the bank named them: the first candidate that can stay on the line.
+
+        ``candidates`` are (node, ``InstdAmt``, ``TxAmt`` or ``Amt``) in the order of ``_original_amount_nodes``. Returns the
+        values of the line (``foreign_currency_id`` and ``amount_currency``, signed like ``amount``), or ``{}``. Nothing is
+        worked out from an exchange rate (``CcyXchg``): an amount the bank did not state would look like one it did.
+        """
+        for node, kind in candidates:
+            xpath = "./ns:Amt" if kind == "Amt" else f"./ns:AmtDtls/ns:{kind}/ns:Amt"
+            amount_node = node.xpath(xpath, namespaces={"ns": ns})
+            if not amount_node:
+                continue
+            values = self._original_amount_values(
+                ns, node, amount_node[0].get("Ccy"), amount_node[0].text, statement_currency, book
+            )
+            if values:
+                return values
+        return {}
+
+    def _drop_pair_that_contradicts_the_line(self, transaction):
+        """Keep the original currency and amount on a line only when they agree with the line.
+
+        Both amounts must be finite and the amount in the currency must have the sign of the amount of the
+        line. The amount of the line comes from the entry and the original amount from its transaction, and
+        they can disagree (an entry that says a debit, its only transaction a credit): a line signed one way
+        in euro and the other in dollars is no payment, and Odoo refuses to post it, which would refuse the
+        whole statement. Such a line comes without the pair and the statement is accepted.
+        """
+        original = transaction.get("amount_currency")
+        if original is None:
+            return
+        amount = transaction["amount"]
+        agrees = (
+            math.isfinite(amount)
+            and math.isfinite(original)
+            and amount != 0
+            and original != 0
+            and (amount > 0) == (original > 0)
+        )
+        if not agrees:
+            transaction.pop("foreign_currency_id", None)
+            transaction.pop("amount_currency", None)
+            _logger.info(
+                "The original amount %s of an entry of %s does not agree with it: "
+                "the line comes without the original currency.",
+                original,
+                amount,
+            )
+
     def parse_amount(self, ns, node):
         """Parse element that contains Amount and CreditDebitIndicator."""
         if node is None:
             return 0.0
-        sign = 1
+        sign = self._credit_debit_sign(ns, node)
         amount = 0.0
-        sign_node = node.xpath("ns:CdtDbtInd", namespaces={"ns": ns})
-        if not sign_node:
-            sign_node = node.xpath("../../ns:CdtDbtInd", namespaces={"ns": ns})
-        if sign_node and sign_node[0].text == "DBIT":
-            sign = -1
+        amount_node = self._amount_node(ns, node)
+        if amount_node is not None:
+            amount = sign * float(amount_node.text)
+        return amount
+
+    def _amount_node(self, ns, node):
+        """The ``Amt`` of the node itself, else the one of its ``AmtDtls/TxAmt``."""
         amount_node = node.xpath("ns:Amt", namespaces={"ns": ns})
         if not amount_node:
-            amount_node = node.xpath(
-                "./ns:AmtDtls/ns:TxAmt/ns:Amt", namespaces={"ns": ns}
-            )
-        if amount_node:
-            amount = sign * float(amount_node[0].text)
-        return amount
+            amount_node = node.xpath("./ns:AmtDtls/ns:TxAmt/ns:Amt", namespaces={"ns": ns})
+        return amount_node[0] if amount_node else None
 
     def add_value_from_node(self, ns, node, xpath_str, obj, attr_name, join_str=None):
         """Add value to object from first or all nodes found with xpath.
@@ -271,7 +380,7 @@ class AccountStatementImportCamtParser(models.AbstractModel):
             [f"{key}: {val}" for key, val in transaction["narration"].items()]
         )
 
-    def parse_entry(self, ns, node):
+    def parse_entry(self, ns, node, statement_currency=None, book=None):
         """Parse an Ntry node and yield transactions"""
         transaction = {
             "payment_ref": "/",
@@ -285,6 +394,8 @@ class AccountStatementImportCamtParser(models.AbstractModel):
         amount = self.parse_amount(ns, node)
         if amount != 0.0:
             transaction["amount"] = amount
+        currency = statement_currency or node.xpath("string(./ns:Amt/@Ccy)", namespaces={"ns": ns})
+        book = book or self._book()
         self.add_value_from_node(
             ns,
             node,
@@ -340,33 +451,187 @@ class AccountStatementImportCamtParser(models.AbstractModel):
 
         details_nodes = node.xpath("./ns:NtryDtls/ns:TxDtls", namespaces={"ns": ns})
         if len(details_nodes) == 0:
+            if amount != 0.0:
+                transaction.update(
+                    self.parse_original_amount(ns, self._original_amount_nodes(node), currency, book)
+                )
             self.generate_narration(transaction)
             yield transaction
             return
-        # The booked amount (Ntry/Amt) is what moved the account. A batch entry
-        # is split into one line per TxDtls only when the transaction amounts
-        # add up to it; a single TxDtls, or a batch that does not add up, keeps
-        # the booked amount on one line, so the lines match the balances.
+        # The booked amount (Ntry/Amt) is what moved the account. A batch entry is split into one line
+        # per TxDtls when the lines can be made to add up to it, so the lines match the balances;
+        # a batch that cannot be split keeps the booked amount on one line.
         details_amounts = [self.parse_amount(ns, d) for d in details_nodes]
-        if len(details_nodes) > 1 and (
-            round(sum(details_amounts), 2) != round(transaction["amount"], 2)
-            or 0.0 in details_amounts
-        ):
-            self.generate_narration(transaction)
-            yield transaction
-            return
+        parts = None
+        if len(details_nodes) > 1:
+            parts = self._split_batch(ns, node, details_nodes, transaction["amount"], currency)
+            if parts is None:
+                if amount != 0.0:
+                    transaction.update(
+                        self.parse_original_amount(ns, self._original_amount_nodes(node), currency, book)
+                    )
+                self.generate_narration(transaction)
+                yield transaction
+                return
         transaction_base = transaction
-        for details_node, details_amount in zip(
-            details_nodes, details_amounts, strict=True
+        for index, (details_node, details_amount) in enumerate(
+            zip(details_nodes, details_amounts, strict=True)
         ):
             transaction = transaction_base.copy()
             self.parse_transaction_details(ns, details_node, transaction)
-            if len(details_nodes) > 1 or (
-                transaction["amount"] == 0.0 and details_amount != 0.0
-            ):
+            # The original amount of the whole entry is not that of one part of it.
+            whole_entry = parts is None
+            if parts is not None:
+                transaction["amount"] = parts[index]
+            elif transaction["amount"] == 0.0 and details_amount != 0.0:
                 transaction["amount"] = details_amount
+                whole_entry = False
+            transaction.update(
+                self.parse_original_amount(
+                    ns,
+                    self._original_amount_nodes(node, details_node, entry_too=whole_entry),
+                    currency,
+                    book,
+                )
+            )
             self.generate_narration(transaction)
             yield transaction
+
+    _AMOUNT_GETTERS = ("TxAmt", "CntrValAmt", "InstdAmt", None)
+
+    def _amount_and_currency(self, ns, node, currency=None, own_only=False):
+        """(amount, code) of the first of ``TxAmt``, ``CntrValAmt``, ``InstdAmt`` and the own ``Amt`` of the node that has one.
+
+        With ``currency`` only an amount in that currency counts; ``own_only`` reads the own ``Amt`` alone.
+        """
+        for kind in (None,) if own_only else self._AMOUNT_GETTERS:
+            xpath = "./ns:Amt" if kind is None else f"./ns:AmtDtls/ns:{kind}/ns:Amt"
+            found = node.xpath(xpath, namespaces={"ns": ns})
+            if not found or not found[0].text:
+                continue
+            code = found[0].get("Ccy")
+            if currency is None or code == currency:
+                return float(found[0].text), code
+        return None, None
+
+    def _exchange_rate(self, ns, nodes):
+        """The rate the bank wrote for the first of the nodes that has one, as the number to multiply by.
+
+        A rate under ``TxAmt`` or ``InstdAmt`` is the one to multiply by, one under ``CntrValAmt`` is turned over.
+        """
+        ns_map = {"ns": ns}
+        for node in nodes:
+            source = node.xpath(
+                "./ns:AmtDtls/ns:TxAmt/ns:CcyXchg/ns:XchgRate | ./ns:AmtDtls/ns:InstdAmt/ns:CcyXchg/ns:XchgRate",
+                namespaces=ns_map,
+            )
+            target = node.xpath("./ns:AmtDtls/ns:CntrValAmt/ns:CcyXchg/ns:XchgRate", namespaces=ns_map)
+            source_rate = float(source[0].text) if source and source[0].text else None
+            target_rate = float(target[0].text) if target and target[0].text else None
+            if source_rate:
+                return source_rate
+            if target_rate:
+                return 1 / target_rate
+        return None
+
+    def _detail_in_journal_currency(self, ns, detail, entry, journal, currency):
+        """The amount of a transaction in the currency of the journal, unsigned, or None.
+
+        The rate is the one the bank wrote for the transaction (else for the entry), turned the way the amounts of that
+        transaction (else of the entry) say. None when the bank wrote no rate and no amount in the currency of the journal for it.
+        """
+
+        def same(first, second, digits=None):
+            if digits:
+                return float_compare(first, second, precision_digits=digits) == 0
+            if currency:
+                return currency.compare_amounts(first, second) == 0
+            return float_compare(first, second, precision_digits=2) == 0
+
+        entry_amount = self._amount_and_currency(ns, entry, currency=journal, own_only=True)[0]
+        details_amount = self._amount_and_currency(ns, detail, currency=journal, own_only=True)[0]
+        amount, code = self._amount_and_currency(ns, detail)
+        if not amount:
+            amount, code = self._amount_and_currency(ns, entry)
+        if not amount:
+            return None
+        entry_in_currency = self._amount_and_currency(ns, entry, currency=code)[0]
+        details_in_currency = self._amount_and_currency(ns, detail, currency=code)[0]
+        if code == journal:
+            rate = 1.0
+        else:
+            rate = self._exchange_rate(ns, (detail, entry))
+            entry_amount = details_amount or entry_amount
+            if details_amount:
+                entry_in_currency = details_in_currency
+            elif not entry_in_currency:
+                entry_in_currency = amount
+            computed = entry_amount / entry_in_currency if entry_amount and entry_in_currency else None
+            if rate and computed:
+                if same(rate, computed, digits=4):
+                    rate = computed
+                elif same(rate, 1 / computed, digits=4):
+                    rate = 1 / computed
+            elif not rate:
+                # The amount of the entry would be the amount of the whole batch, not of this transaction.
+                own = self._amount_and_currency(ns, detail, currency=journal)[0]
+                if own:
+                    amount, rate = own, 1.0
+            if not rate:
+                return None
+        result = amount * rate
+        total_node = entry.xpath("./ns:NtryDtls/ns:Btch/ns:TtlAmt", namespaces={"ns": ns})
+        total = float(total_node[0].text) if total_node and total_node[0].text else None
+        total_code = total_node[0].get("Ccy") if total_node else None
+        if not total or total_code != journal:
+            entry_amount = details_amount or entry_amount
+            total = total or amount
+            if entry_amount:
+                if same(total * rate, entry_amount):
+                    result = amount * rate
+                elif same(total / rate, entry_amount):
+                    result = amount / rate
+        return result
+
+    def _split_batch(self, ns, entry, details_nodes, booked, statement_currency):
+        """The amounts of the lines of a batch entry, one per TxDtls, or None when it stays one line.
+
+        A batch in the currency of the statement is split when its transactions add up to the booked amount and none is
+        zero. A batch with a transaction in another currency is always split: each transaction is turned into the currency of
+        the statement (``_detail_in_journal_currency``), and what the rounding leaves of the booked amount goes to the largest
+        line, so the lines add up to the entry. A transaction with no rate and no amount in the currency of the statement is
+        turned by the rate the other transactions of its currency leave in the booked amount. None when even that is not possible or a transaction names no amount.
+        """
+        found = [self._amount_and_currency(ns, d) for d in details_nodes]
+        if any(not amount for amount, _code in found):
+            return None
+        if all(not code or code == statement_currency or not statement_currency for _amount, code in found):
+            amounts = [self.parse_amount(ns, d) for d in details_nodes]
+            if round(sum(amounts), 2) != round(booked, 2) or 0.0 in amounts:
+                return None
+            return amounts
+        if not booked:
+            return None
+        currency = self.env["res.currency"].search([("name", "=", statement_currency)], limit=1)
+        rounding = currency.round if currency else (lambda value: round(value, 2))
+        signs = [self._credit_debit_sign(ns, d) for d in details_nodes]
+        lines = []
+        for detail, sign in zip(details_nodes, signs, strict=True):
+            converted = self._detail_in_journal_currency(ns, detail, entry, statement_currency, currency)
+            lines.append(None if converted is None else sign * converted)
+        missing = [i for i, line in enumerate(lines) if line is None]
+        if missing:
+            codes = {found[i][1] for i in missing}
+            denominator = sum(signs[i] * found[i][0] for i in missing)
+            numerator = booked - sum(line for line in lines if line is not None)
+            if len(codes) != 1 or not denominator or numerator / denominator <= 0:
+                return None
+            for i in missing:
+                lines[i] = signs[i] * found[i][0] * numerator / denominator
+        lines = [rounding(line) for line in lines]
+        largest = max(range(len(lines)), key=lambda i: (abs(lines[i]), i))
+        lines[largest] = rounding(lines[largest] + booked - sum(lines))
+        return lines
 
     def get_balance_amounts(self, ns, node):
         """Return opening and closing balance.
@@ -460,8 +725,13 @@ class AccountStatementImportCamtParser(models.AbstractModel):
         entry_nodes = node.xpath("./ns:Ntry", namespaces={"ns": ns})
         transactions = []
         used_ids = set()
+        book = self._book()
         for entry_index, entry_node in enumerate(entry_nodes, start=1):
-            entry_transactions = list(self.parse_entry(ns, entry_node))
+            entry_transactions = list(
+                self.parse_entry(ns, entry_node, result.get("currency"), book)
+            )
+            for transaction in entry_transactions:
+                self._drop_pair_that_contradicts_the_line(transaction)
             entry_id = self._get_entry_import_id(
                 ns, entry_node, result.get("name"), entry_index, used_ids
             )
