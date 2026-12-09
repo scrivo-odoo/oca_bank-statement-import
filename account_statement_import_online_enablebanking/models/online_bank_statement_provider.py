@@ -399,7 +399,14 @@ class OnlineBankStatementProviderEnablebanking(models.Model):
             amount = Decimal(str(instructed.get("amount")))
         except ArithmeticError:
             return {}
-        if not code or not amount.is_finite() or amount == 0 or code == transaction["transaction_amount"].get("currency"):
+        if not code or not amount.is_finite() or amount == 0:
+            return {}
+        # Odoo refuses a foreign currency that is the currency of the journal; the account answer need not name that currency.
+        journal_currency = (self.journal_id.currency_id or self.company_id.currency_id).name
+        if code in (transaction["transaction_amount"].get("currency"), journal_currency):
+            return {}
+        # The pair belongs to a user who works with several currencies.
+        if not self.env.user.has_group("base.group_multi_currency"):
             return {}
         original = float(abs(amount)) * multiplier
         # The pair stays only when it agrees with the line: both amounts are finite (a Decimal too big for a float is not) and have the same sign. An amount that goes against the direction of the line
