@@ -39,7 +39,8 @@ class TestOriginalCurrencyPair(TransactionCase):
         wanted.write({"active": True})
         self.env.invalidate_all()
 
-    def _import(self, amount, original_currency, original_amount):
+    def _import_rows(self, rows):
+        """Import one file with a row per (label, amount, original currency, original amount); return its lines by label."""
         journal = self.env["account.journal"].create(
             {
                 "name": "Pair bank",
@@ -48,10 +49,8 @@ class TestOriginalCurrencyPair(TransactionCase):
                 "company_id": self.env.company.id,
             }
         )
-        csv = 'Date,Label,Amount,OrigCcy,OrigAmt\n"12/15/2026","pair","%s","%s","%s"\n' % (
-            amount,
-            original_currency,
-            original_amount,
+        csv = "Date,Label,Amount,OrigCcy,OrigAmt\n" + "".join(
+            '"12/15/2026","%s","%s","%s","%s"\n' % row for row in rows
         )
         wizard = (
             self.env["account.statement.import"]
@@ -65,7 +64,11 @@ class TestOriginalCurrencyPair(TransactionCase):
             )
         )
         wizard.import_file_button()
-        return self.env["account.bank.statement.line"].search([("journal_id", "=", journal.id)])
+        lines = self.env["account.bank.statement.line"].search([("journal_id", "=", journal.id)])
+        return {line.payment_ref: line for line in lines}
+
+    def _import(self, amount, original_currency, original_amount):
+        return self._import_rows([("pair", amount, original_currency, original_amount)])["pair"]
 
     def _assert_pair(self, line, currency, amount_currency):
         self.assertEqual(line.foreign_currency_id, currency)
@@ -150,3 +153,22 @@ class TestOriginalCurrencyPair(TransactionCase):
         line = self._import("0", "USD", "60")
         self.assertEqual(line.amount, 0)
         self._assert_no_pair(line)
+
+    # One file with good and bad rows side by side
+
+    def test_bad_rows_do_not_refuse_the_good_one(self):
+        self._book(self.gbp)
+        lines = self._import_rows(
+            [
+                ("good", "-50", "GBP", "40"),
+                ("unknown", "-30", "XXQ", "20"),
+                ("inactive", "-20", "USD", "25"),
+                ("no code", "-10", "", "12"),
+            ]
+        )
+        self.assertEqual(set(lines), {"good", "unknown", "inactive", "no code"})
+        self.assertEqual(lines["good"].statement_id, lines["unknown"].statement_id)
+        self._assert_pair(lines["good"], self.gbp, -40)
+        for label, amount in (("unknown", -30), ("inactive", -20), ("no code", -10)):
+            self.assertEqual(lines[label].amount, amount)
+            self._assert_no_pair(lines[label])
