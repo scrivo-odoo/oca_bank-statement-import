@@ -358,7 +358,7 @@ class AccountStatementImportSheetParser(models.TransientModel):
         line = {
             "timestamp": timestamp,
             "amount": amount,
-            "currency": currency,
+            "currency": currency or currency_code,
             "original_amount": original_amount,
             "original_currency": raw_values["original_currency_column"],
         }

@@ -82,6 +82,7 @@ class AccountStatementImportSheetParser(models.TransientModel):
                 cell_value = xlsx.cell(row=row, column=col_index).value
                 if isinstance(cell_value, datetime):
                     cell_value = cell_value.strftime(mapping.timestamp_format)
-                values.append(str(cell_value))
+                # An empty cell reads as in CSV: an empty text, not "None"
+                values.append("" if cell_value is None else str(cell_value))
             parsed_rows.append(values)
         return parsed_rows
