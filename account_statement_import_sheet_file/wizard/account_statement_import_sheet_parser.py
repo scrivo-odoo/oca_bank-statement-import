@@ -144,9 +144,10 @@ class AccountStatementImportSheetParser(models.TransientModel):
                     "balance_end_real": balance_end,
                 }
             )
+        book = self._book()
         transactions = list(
             itertools.chain.from_iterable(
-                self._convert_line_to_transactions(line) for line in lines
+                self._convert_line_to_transactions(line, book) for line in lines
             )
         )
         data.update({"transactions": transactions})
@@ -367,7 +368,44 @@ class AccountStatementImportSheetParser(models.TransientModel):
         return lines
 
     @api.model
-    def _convert_line_to_transactions(self, line):  # noqa: C901
+    def _book(self):
+        """Active currencies by code and whether the book works with several: read once per file."""
+        return {
+            "currencies": {c.name: c.id for c in self.env["res.currency"].search([])},
+            "several": self.env.user.has_group("base.group_multi_currency"),
+        }
+
+    @api.model
+    def _original_pair_values(self, amount, currency, original_amount, original_currency, book):
+        """Values of the original currency and amount, or ``{}`` when the pair cannot stay on the line.
+
+        Odoo refuses a line whose pair is incomplete or in a currency it does not work with, and that
+        refuses the whole statement; so the pair stays only when the code names an active currency other
+        than the currency of the line, the book works with several currencies, and both amounts are
+        non-zero. An amount the file does not state is not worked out from a rate.
+        """
+        code = (original_currency or "").strip().upper()
+        if not code or code == (currency or "").strip().upper() or not book["several"]:
+            return {}
+        try:
+            original = float(original_amount)
+        except (TypeError, ValueError):
+            return {}
+        if not (math.isfinite(original) and original and math.isfinite(amount) and amount):
+            return {}
+        currency_id = {name.upper(): id_ for name, id_ in book["currencies"].items()}.get(code)
+        if not currency_id:
+            _logger.info(
+                "The currency %s of the original amount is unknown or not active: "
+                "the line comes without the original currency.",
+                code,
+            )
+            return {}
+        return {"foreign_currency_id": currency_id, "amount_currency": str(original_amount)}
+
+    @api.model
+    def _convert_line_to_transactions(self, line, book=None):  # noqa: C901
+        book = book or self._book()
         timestamp = line["timestamp"]
         amount = line["amount"]
         currency = line["currency"]
@@ -386,26 +424,13 @@ class AccountStatementImportSheetParser(models.TransientModel):
             "amount": str(amount),
         }
 
-        if original_currency == currency:
-            original_currency = None
-            if not amount:
-                amount = original_amount
-            original_amount = "0.0"
-
-        def _update_currency(column_name, value):
-            if value:
-                currency = self.env["res.currency"].search(
-                    [("name", "=", value)],
-                    limit=1,
-                )
-                if currency:
-                    transaction[column_name] = currency.id
-
-        _update_currency("currency_id", currency)
-        _update_currency("foreign_currency_id", original_currency)
-
-        if original_amount:
-            transaction["amount_currency"] = str(original_amount)
+        if currency and book["currencies"].get(currency):
+            transaction["currency_id"] = book["currencies"][currency]
+        transaction.update(
+            self._original_pair_values(
+                amount, currency, original_amount, original_currency, book
+            )
+        )
 
         if transaction_id:
             transaction["unique_import_id"] = (
