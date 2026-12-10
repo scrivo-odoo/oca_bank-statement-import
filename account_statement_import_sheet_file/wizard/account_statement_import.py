@@ -33,11 +33,33 @@ class AccountStatementImport(models.TransientModel):
                 return Parser.parse(
                     data_file, self.sheet_mapping_id, self.statement_filename
                 )
+            except UserError:
+                raise
             except BaseException as exc:
                 if self.env.context.get("account_statement_import_sheet_file_test"):
                     raise
                 raise UserError(self.env._("Bad file/mapping: ") + str(exc)) from exc
         return super()._parse_file(data_file)
+
+    def import_single_statement(self, single_statement_data, result):
+        """Name the rows of the file that are in other currencies than the journal."""
+        if isinstance(single_statement_data, tuple):
+            currency_code, _account_number, stmts_vals = single_statement_data
+            codes = []
+            for st_vals in stmts_vals:
+                codes.extend(st_vals.pop("foreign_currency_codes", []))
+            if codes:
+                Parser = self.env["account.statement.import.sheet.parser"]
+                result["notifications"].append(
+                    self.env._(
+                        "%(count)d row(s) in other currencies were skipped, the "
+                        "journal currency is %(journal)s: %(codes)s.",
+                        count=len(codes),
+                        journal=currency_code,
+                        codes=Parser._foreign_codes_text(codes),
+                    )
+                )
+        return super().import_single_statement(single_statement_data, result)
 
     def _create_bank_statements(self, stmts_vals, result):
         """Set balance_end_real if not already provided by the file."""

@@ -121,6 +121,23 @@ class AccountStatementImportSheetParser(models.TransientModel):
         lines = getattr(self, f"_parse_lines_{sheet_type}")(
             mapping, data_file, currency_code
         )
+        foreign_codes = [
+            line["foreign_currency_code"]
+            for line in lines
+            if "foreign_currency_code" in line
+        ]
+        lines = [line for line in lines if "foreign_currency_code" not in line]
+        if not lines and foreign_codes:
+            raise UserError(
+                self.env._(
+                    "No row of the file is in the journal currency %(journal)s: "
+                    "%(count)d row(s) are in other currencies (%(codes)s). "
+                    "Nothing was imported.",
+                    journal=currency_code,
+                    count=len(foreign_codes),
+                    codes=self._foreign_codes_text(foreign_codes),
+                )
+            )
         if not lines:
             return currency_code, account_number, [{"transactions": []}]
         lines = sorted(lines, key=lambda line: line["timestamp"])
@@ -151,7 +168,17 @@ class AccountStatementImportSheetParser(models.TransientModel):
             )
         )
         data.update({"transactions": transactions})
+        if foreign_codes:
+            data["foreign_currency_codes"] = foreign_codes
         return currency_code, account_number, [data]
+
+    @api.model
+    def _foreign_codes_text(self, codes):
+        """The codes with their row counts, e.g. ``USD x2, XXQ x1``."""
+        counts = {}
+        for code in codes:
+            counts[code] = counts.get(code, 0) + 1
+        return ", ".join(f"{code} x{count}" for code, count in sorted(counts.items()))
 
     def _get_column_indexes(self, header, column_name, mapping):
         column_indexes = []
@@ -269,10 +296,11 @@ class AccountStatementImportSheetParser(models.TransientModel):
             raw_values[column] = self._get_values_from_column(values, columns, column)
 
         timestamp = raw_values["timestamp_column"]
-        currency = raw_values["currency_column"] or currency_code
+        currency = str(raw_values["currency_column"] or "").strip().upper()
 
-        if currency != currency_code:
-            return None
+        if currency and currency != currency_code.upper():
+            # The caller counts these rows: they are not lost silently
+            return {"foreign_currency_code": currency}
 
         def _decimal(column_name):
             if columns[column_name]:
