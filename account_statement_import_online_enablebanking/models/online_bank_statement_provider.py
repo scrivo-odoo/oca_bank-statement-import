@@ -21,6 +21,9 @@ TRANSACTION_FIELDS = {"transaction_amount.amount": NUMBER, "credit_debit_indicat
 # its start. Recorded answers of the two banks: the value date is 0 or 1 day after the booking.
 VALUE_DATE_LAG = timedelta(days=7)
 
+# ASPSP names (lower case) of the banks whose reference is the number of the operation: the API gives one per operation and the CAMT file of the bank writes it as the number of the operation.
+OPERATION_NUMBER_BANKS = frozenset({"revolut"})
+
 
 class OnlineBankStatementProviderEnablebanking(models.Model):
     _inherit = "online.bank.statement.provider"
@@ -264,7 +267,9 @@ class OnlineBankStatementProviderEnablebanking(models.Model):
     def _enablebanking_lines(self, raw_transactions):
         """Statement line values of the booked, non-zero transactions of one answer, each with a key of its own."""
         self.ensure_one()
+        one_number = self._enablebanking_reference_is_the_operation()
         twins = Counter()
+        what_a_number_says = {}
         skipped_zero = []
         lines = []
         for transaction in raw_transactions:
@@ -278,10 +283,18 @@ class OnlineBankStatementProviderEnablebanking(models.Model):
                 )
                 continue
             digest = self._enablebanking_digest(transaction)
-            twin = (transaction.get("entry_reference"), digest)
+            reference = self._enablebanking_reference(transaction, one_number)
+            if one_number and what_a_number_says.setdefault(reference, digest) != digest:
+                raise ValidationError(
+                    self.env._(
+                        "The bank gave the reference %(reference)s to two different operations in one answer: nothing was taken in.",
+                        reference=reference,
+                    )
+                )
+            twin = (reference, digest)
             twins[twin] += 1
             vals = self._get_transaction_vals(transaction, len(lines) + 1)
-            vals["unique_import_id"] = self._enablebanking_key(transaction, digest, twins[twin])
+            vals["unique_import_id"] = self._enablebanking_key(reference, digest, twins[twin], one_number)
             lines.append(vals)
         if skipped_zero:
             _logger.info(
@@ -291,6 +304,17 @@ class OnlineBankStatementProviderEnablebanking(models.Model):
                 ", ".join(skipped_zero),
             )
         return lines
+
+    def _enablebanking_reference_is_the_operation(self):
+        """Whether the bank of this provider is one whose reference is the number of the operation (`OPERATION_NUMBER_BANKS`)."""
+        name = self.enablebanking_application_id.aspsp_name or ""
+        return name.strip().casefold() in OPERATION_NUMBER_BANKS
+
+    @staticmethod
+    def _enablebanking_reference(transaction, one_number):
+        """The reference of a line in the one writing that the counts and the key take: the number of the operation as the file of the bank writes it (lower case, no dashes), or the reference as the bank wrote it."""
+        reference = transaction.get("entry_reference") or ""
+        return reference.replace("-", "").lower() if one_number else reference
 
     @staticmethod
     def _enablebanking_counterparty(transaction):
@@ -321,14 +345,14 @@ class OnlineBankStatementProviderEnablebanking(models.Model):
         return hashlib.sha256(json.dumps(parts, ensure_ascii=False).encode()).hexdigest()[:16]
 
     @staticmethod
-    def _enablebanking_key(transaction, digest, ordinal):
-        """The key a line is known by: the reference of the bank and what the line says, and its number among identical ones.
+    def _enablebanking_key(reference, digest, ordinal, one_number):
+        """The key a line is known by, and its number among identical ones.
 
-        The reference alone is not one: banks repeat it for lines of other days and amounts (the sandbox answer has 126 different
-        in 150 lines), and the base module drops a line whose key it already knows, so a repeated reference would lose lines
-        without a word. What the line says does not change between pulls, so the same line gets the same key in any window.
+        For a bank whose reference is the number of the operation (`OPERATION_NUMBER_BANKS`) the key is that number, the key the file of the bank gives, so a line that comes by the API and by the file is one line.
+        For any other bank it is the reference and what the line says: banks repeat a reference for lines of other days and amounts (the sandbox answer has 126 different in 150 lines), and the base module drops a line
+        whose key it already knows, so a repeated reference alone would lose lines without a word. What the line says does not change between pulls, so the same line gets the same key in any window.
         """
-        key = f"{transaction.get('entry_reference') or 'h'}:{digest}"
+        key = reference if one_number and reference else f"{reference or 'h'}:{digest}"
         return key if ordinal == 1 else f"{key}:{ordinal}"
 
     def _get_transaction_vals(self, transaction, sequence):
