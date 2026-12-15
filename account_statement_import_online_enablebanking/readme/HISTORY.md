@@ -1,8 +1,14 @@
+20.0.1.1.0 (2026-12-16)
+For a bank whose reference is the number of the operation (Revolut, found by its BIC REVOLT21, or by its name when the application has no BIC) the key of a line is that number as the CAMT file of the bank writes it (lower case, no dashes), so a line that comes by the API and by the file is one line. For every other bank the key is unchanged: the reference and what the line says.
+Two different lines under one number in one answer refuse the whole pull (nothing is taken in) for such a bank; lines without a reference are not counted, they are known by what they say as before.
+A pull writes in the log which rule made its keys.
+Lines already pulled keep their old key: after the update, pull a journal of such a bank forward only, or rewrite the keys once (the books that keep them do it in a migration of their own).
+
 20.0.1.0.0 (2026-11-21)
 Migration to 20.0 (Odoo 20 has no res.bank, so the application carries the BIC of the bank; access rules in ir.access.csv; ir.config_parameter.get_str).
 Lines with a zero amount are skipped and named in the log; pending lines are not taken.
 The account of a journal is the one with its IBAN in its currency (banks give one IBAN to several currency accounts).
-The key of a line is the reference of the bank and what the line says, so repeated or missing references lose nothing.
+The key of a line is the reference of the bank and what the line says, so repeated or missing references lose nothing (not so for a bank whose reference is the number of the operation: see 20.0.1.1.0).
 The counterparty is the creditor of a debit and the debtor of a credit.
 A refusal of the bank or an expired consent is an error, not an empty pull.
 The private key of the application is a file named by ENABLEBANKING_KEY_FILE, not a column of the database.

@@ -21,8 +21,10 @@ TRANSACTION_FIELDS = {"transaction_amount.amount": NUMBER, "credit_debit_indicat
 # its start. Recorded answers of the two banks: the value date is 0 or 1 day after the booking.
 VALUE_DATE_LAG = timedelta(days=7)
 
-# ASPSP names (lower case) of the banks whose reference is the number of the operation: the API gives one per operation and the CAMT file of the bank writes it as the number of the operation.
-OPERATION_NUMBER_BANKS = frozenset({"revolut"})
+# Banks whose reference is the number of the operation: the API gives one per operation and the CAMT file of the bank writes it as the number of the operation. The bank is found by its BIC, which the Enable Banking
+# catalogue keeps when it renames a bank; an application made with the name and the country alone (a bank that gives no BIC) is found by the name, in lower case.
+OPERATION_NUMBER_BICS = frozenset({"REVOLT21"})
+OPERATION_NUMBER_NAMES = frozenset({"revolut"})
 
 
 class OnlineBankStatementProviderEnablebanking(models.Model):
@@ -267,7 +269,11 @@ class OnlineBankStatementProviderEnablebanking(models.Model):
     def _enablebanking_lines(self, raw_transactions):
         """Statement line values of the booked, non-zero transactions of one answer, each with a key of its own."""
         self.ensure_one()
-        one_number = self._enablebanking_reference_is_the_operation()
+        one_number, rule = self._enablebanking_reference_rule()
+        _logger.info(
+            "Pull of journal %(journal)s: the key of a line is %(rule)s",
+            {"journal": self.journal_id.display_name, "rule": rule},
+        )
         twins = Counter()
         what_a_number_says = {}
         skipped_zero = []
@@ -284,7 +290,7 @@ class OnlineBankStatementProviderEnablebanking(models.Model):
                 continue
             digest = self._enablebanking_digest(transaction)
             reference = self._enablebanking_reference(transaction, one_number)
-            if one_number and what_a_number_says.setdefault(reference, digest) != digest:
+            if one_number and reference and what_a_number_says.setdefault(reference, digest) != digest:
                 raise ValidationError(
                     self.env._(
                         "The bank gave the reference %(reference)s to two different operations in one answer: nothing was taken in.",
@@ -305,10 +311,25 @@ class OnlineBankStatementProviderEnablebanking(models.Model):
             )
         return lines
 
+    def _enablebanking_reference_rule(self):
+        """Whether the reference of this provider's bank is the number of the operation, and the words that say which rule made the keys of a pull and how the bank was found.
+
+        The BIC of the application decides when it has one; an application with no BIC is found by the name of the bank.
+        """
+        application = self.enablebanking_application_id
+        bic = (application.bank_bic or "").strip().upper()
+        if bic:
+            if bic in OPERATION_NUMBER_BICS:
+                return True, f"the number of the operation (the bank is found by its BIC {bic})"
+            return False, f"the reference and what the line says (the BIC {bic} is not of a bank whose reference is the number of the operation)"
+        name = (application.aspsp_name or "").strip().casefold()
+        if name in OPERATION_NUMBER_NAMES:
+            return True, "the number of the operation (the application has no BIC, the bank is found by its name)"
+        return False, "the reference and what the line says (the application has no BIC and its bank is not named as one whose reference is the number of the operation)"
+
     def _enablebanking_reference_is_the_operation(self):
-        """Whether the bank of this provider is one whose reference is the number of the operation (`OPERATION_NUMBER_BANKS`)."""
-        name = self.enablebanking_application_id.aspsp_name or ""
-        return name.strip().casefold() in OPERATION_NUMBER_BANKS
+        """Whether the bank of this provider is one whose reference is the number of the operation (`_enablebanking_reference_rule`)."""
+        return self._enablebanking_reference_rule()[0]
 
     @staticmethod
     def _enablebanking_reference(transaction, one_number):
@@ -348,7 +369,7 @@ class OnlineBankStatementProviderEnablebanking(models.Model):
     def _enablebanking_key(reference, digest, ordinal, one_number):
         """The key a line is known by, and its number among identical ones.
 
-        For a bank whose reference is the number of the operation (`OPERATION_NUMBER_BANKS`) the key is that number, the key the file of the bank gives, so a line that comes by the API and by the file is one line.
+        For a bank whose reference is the number of the operation (`OPERATION_NUMBER_BICS`, `OPERATION_NUMBER_NAMES`) the key is that number, the key the file of the bank gives, so a line that comes by the API and by the file is one line.
         For any other bank it is the reference and what the line says: banks repeat a reference for lines of other days and amounts (the sandbox answer has 126 different in 150 lines), and the base module drops a line
         whose key it already knows, so a repeated reference alone would lose lines without a word. What the line says does not change between pulls, so the same line gets the same key in any window.
         """
