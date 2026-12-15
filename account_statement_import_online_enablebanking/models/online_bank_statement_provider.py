@@ -23,9 +23,9 @@ VALUE_DATE_LAG = timedelta(days=7)
 
 # Banks whose reference is the number of the operation: the API gives one per operation
 # and the CAMT file of the bank writes it as the number of the operation. The bank is
-# found by its BIC, which the Enable Banking
-# catalogue keeps when it renames a bank; an application made with the name and the
-# country alone (a bank that gives no BIC) is found by the name, in lower case.
+# found by its BIC, which the Enable Banking catalogue keeps when it renames a bank; an
+# application made with the name and the country alone (a bank that gives no BIC) is
+# found by the name, in lower case.
 OPERATION_NUMBER_BICS = frozenset({"REVOLT21"})
 OPERATION_NUMBER_NAMES = frozenset({"revolut"})
 
