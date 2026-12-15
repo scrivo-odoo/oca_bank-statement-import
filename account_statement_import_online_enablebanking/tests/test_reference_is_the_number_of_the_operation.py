@@ -15,7 +15,7 @@ from datetime import datetime
 from odoo.exceptions import ValidationError
 from odoo.tests import tagged
 
-from .test_enablebanking import OWN_IBAN, EnableBankingCase, account, line, session
+from .test_enablebanking import EnableBankingCase, account, line, session
 
 REVOLUT_IBAN = "LV80BANK0000435195002"
 SINCE, UNTIL = datetime(2026, 10, 1), datetime(2026, 11, 1)
@@ -107,12 +107,71 @@ class TestTheReferenceIsTheNumberOfTheOperation(EnableBankingCase):
 
     def test_a_number_that_comes_twice_with_the_same_content_in_one_answer_is_two_lines_in_whatever_writing(self):
         self.take(self.revolut, [line(UUID_A, "9.99"), line(UUID_A.upper(), "9.99")])
-        self.assertEqual(self.amounts(self.revolut), [-9.99, -9.99])
+        number = "6adae28ee62ca544a5174c026d7871a9"
+        # the keys, not only the amounts: the amounts are the same under the key of the file and under the key with what the line says
+        self.assertEqual(sorted(self.held(self.revolut).mapped("unique_import_id")), sorted([self.prefix(self.revolut) + number, self.prefix(self.revolut) + number + ":2"]))
 
     def test_a_number_that_stands_for_two_different_operations_in_one_answer_is_refused_and_nothing_is_written(self):
         with self.assertRaises(ValidationError):
             self.take(self.revolut, [line(UUID_A, "5.00"), line(UUID_A.upper(), "7.00")])
         self.assertEqual(self.amounts(self.revolut), [])
+
+    # -- lines with no reference: the rule of the number has nothing to guard ------------------------------------------------------------------------------------------------------------------
+
+    def test_two_different_lines_without_a_reference_are_two_lines_and_the_pull_is_not_refused(self):
+        self.take(self.revolut, [line(None, "5.00"), line("", "7.00", booking="2026-10-11")])
+        self.assertEqual(self.amounts(self.revolut), [-7.0, -5.0])
+
+    def test_two_different_lines_without_a_reference_pulled_again_add_nothing(self):
+        answer = [line(None, "5.00"), line(None, "7.00", booking="2026-10-11")]
+        self.assertEqual(self.pulled(self.revolut, answer, answer), [-7.0, -5.0])
+
+    def test_a_line_without_a_reference_is_known_by_what_it_says(self):
+        self.take(self.revolut, [line(None, "5.00")])
+        (key,) = self.held(self.revolut).mapped("unique_import_id")
+        self.assertRegex(key, "^" + self.prefix(self.revolut) + "h:[0-9a-f]{16}$")
+
+    def test_a_line_without_a_reference_beside_a_line_with_one_leaves_the_number_to_the_line_that_has_it(self):
+        self.take(self.revolut, [line(None, "5.00"), line(UUID_A, "6.00")])
+        keys = sorted(self.held(self.revolut).mapped("unique_import_id"))
+        self.assertEqual(len(keys), 2)
+        self.assertIn(self.prefix(self.revolut) + "6adae28ee62ca544a5174c026d7871a9", keys)
+
+    # -- the bank is found by its BIC, and by its name only where the application has none ---------------------------------------------------------------------------------------------
+
+    def key_of_one_line_after(self, **application):
+        """The application of the Revolut provider changed as named, one line taken: the key it got."""
+        self.revolut.enablebanking_application_id.write(application)
+        self.take(self.revolut, [line(UUID_A, "20.00")])
+        (key,) = self.held(self.revolut).mapped("unique_import_id")
+        return key
+
+    def test_the_rule_stands_when_the_catalogue_renames_the_bank_and_the_application_keeps_the_bic(self):
+        key = self.key_of_one_line_after(aspsp_name="Revolut Bank UAB")
+        self.assertEqual(key, self.prefix(self.revolut) + "6adae28ee62ca544a5174c026d7871a9")
+
+    def test_an_application_made_with_the_name_and_no_bic_is_found_by_the_name(self):
+        key = self.key_of_one_line_after(bank_bic=False, aspsp_name="Revolut")
+        self.assertEqual(key, self.prefix(self.revolut) + "6adae28ee62ca544a5174c026d7871a9")
+
+    def test_the_bic_decides_when_the_application_has_one(self):
+        key = self.key_of_one_line_after(bank_bic="UNLALV2X", aspsp_name="Revolut")
+        self.assertEqual(key, f"{self.prefix(self.revolut)}{UUID_A}:" + UUID_KEY_OF_20)
+
+    def test_an_application_with_no_bic_and_another_name_keeps_the_key_with_what_the_line_says(self):
+        key = self.key_of_one_line_after(bank_bic=False, aspsp_name="SEB")
+        self.assertEqual(key, f"{self.prefix(self.revolut)}{UUID_A}:" + UUID_KEY_OF_20)
+
+    def test_a_pull_says_in_the_log_which_rule_made_the_keys(self):
+        logger = "odoo.addons.account_statement_import_online_enablebanking.models.online_bank_statement_provider"
+        with self.assertLogs(logger, "INFO") as logs:
+            self.take(self.revolut, [line(UUID_A, "20.00")])
+        said = " ".join(logs.output)
+        self.assertIn("number of the operation", said)
+        self.assertIn("REVOLT21", said)
+        with self.assertLogs(logger, "INFO") as logs:
+            self.take(self.provider, [line(UUID_A, "20.00")])
+        self.assertIn("what the line says", " ".join(logs.output))
 
     # -- a bank that is not on the list keeps its key ------------------------------------------------------------------------------------------------------------------------------------------
 
