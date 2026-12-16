@@ -2,7 +2,8 @@
 For a bank whose reference is the number of the operation (Revolut, found by its BIC REVOLT21, or by its name when the application has no BIC) the key of a line is that number as the CAMT file of the bank writes it (lower case, no dashes), so a line that comes by the API and by the file is one line. For every other bank the key is unchanged: the reference and what the line says.
 Two different lines under one number in one answer refuse the whole pull (nothing is taken in) for such a bank; lines without a reference are not counted, they are known by what they say as before.
 A pull writes in the log which rule made its keys.
-Lines already pulled keep their old key: a pull after the update that reaches days already taken adds those lines again, unless the keys are rewritten once.
+A migration rewrites the key of the lines already pulled: only in journals whose provider is of such a bank, only keys of the old shape of a UUID reference (the account and the journal, the UUID with dashes, a colon and sixteen hex), only a line that is the only one of its UUID in the journal, and not when the new key is held by another line; run again it changes nothing.
+A known number that comes with another amount or date than the stored line is named in the log as a WARNING; the line in the books is kept as it is.
 
 20.0.1.0.0 (2026-11-21)
 Migration to 20.0 (Odoo 20 has no res.bank, so the application carries the BIC of the bank; access rules in ir.access.csv; ir.config_parameter.get_str).

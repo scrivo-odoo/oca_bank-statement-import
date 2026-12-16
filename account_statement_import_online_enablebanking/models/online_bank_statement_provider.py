@@ -8,6 +8,7 @@ from decimal import Decimal
 
 from odoo import api, fields, models
 from odoo.exceptions import UserError, ValidationError
+from odoo.tools import float_compare
 
 from .enablebanking_application import NUMBER
 
@@ -320,6 +321,68 @@ class OnlineBankStatementProviderEnablebanking(models.Model):
                 ", ".join(skipped_zero),
             )
         return lines
+
+    def _get_statement_filtered_lines(
+        self,
+        unfiltered_lines,
+        statement_values,
+        statement_date_since,
+        statement_date_until,
+    ):
+        """The lines that are new, and a WARNING for a known line that comes changed."""
+        filtered_lines = super()._get_statement_filtered_lines(
+            unfiltered_lines,
+            statement_values,
+            statement_date_since,
+            statement_date_until,
+        )
+        taken = {id(values) for values in filtered_lines}
+        self._enablebanking_warn_of_known_lines_that_changed(
+            [values for values in unfiltered_lines if id(values) not in taken]
+        )
+        return filtered_lines
+
+    def _enablebanking_warn_of_known_lines_that_changed(self, dropped):
+        """Name each dropped line whose key a line of the books holds, and whose amount
+        or date is not the stored one.
+
+        The key of a line of a bank whose reference is the number of the operation is
+        that number, so a bank that corrects a booked operation in place gives the
+        number with the new amount or date, and the pull drops it as known. The line
+        in the books is kept as it is; the WARNING lets a bookkeeper see the drop. A
+        line dropped because of its date has the key as the bank gave it, which no line
+        holds, and is not named.
+        """
+        keys = [values.get("unique_import_id") for values in dropped]
+        stored = {
+            one.unique_import_id: one
+            for one in self.env["account.bank.statement.line"]
+            .sudo()
+            .search([("unique_import_id", "in", [key for key in keys if key])])
+        }
+        currency = self.journal_id.currency_id or self.journal_id.company_id.currency_id
+        for values in dropped:
+            line = stored.get(values.get("unique_import_id"))
+            if not line:
+                continue
+            date_now = values["date"]
+            date_now = date_now.date() if isinstance(date_now, datetime) else date_now
+            amount_now = float(values["amount"])
+            changed = []
+            if float_compare(
+                amount_now, line.amount, precision_rounding=currency.rounding
+            ):
+                changed.append(f"amount {amount_now} (stored {line.amount})")
+            if fields.Date.to_date(date_now) != line.date:
+                changed.append(f"date {date_now} (stored {line.date})")
+            if changed:
+                _logger.warning(
+                    "Enable Banking %s: the line %s is known, and the bank gives it "
+                    "now with another %s; the line in the books is kept as it is",
+                    self.journal_id.display_name,
+                    line.unique_import_id,
+                    " and another ".join(changed),
+                )
 
     def _enablebanking_reference_rule(self):
         """Whether the reference of this provider's bank is the number of the operation,
