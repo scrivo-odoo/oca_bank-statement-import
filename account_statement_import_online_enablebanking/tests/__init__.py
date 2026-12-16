@@ -7,3 +7,5 @@ from . import test_what_the_bank_answered
 from . import test_foreign_currency
 from . import test_original_amount_currency
 from . import test_reference_is_the_number_of_the_operation
+from . import test_migration_of_the_old_key
+from . import test_known_line_that_comes_changed
