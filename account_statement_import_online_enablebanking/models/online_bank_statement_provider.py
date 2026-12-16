@@ -8,6 +8,7 @@ from decimal import Decimal
 
 from odoo import api, fields, models
 from odoo.exceptions import UserError, ValidationError
+from odoo.tools import float_compare
 
 from .enablebanking_application import NUMBER
 
@@ -20,6 +21,14 @@ TRANSACTION_FIELDS = {"transaction_amount.amount": NUMBER, "credit_debit_indicat
 # to find every line it takes, the value date counts up to this long after the booking and a pull reaches this far back before
 # its start. Recorded answers of the two banks: the value date is 0 or 1 day after the booking.
 VALUE_DATE_LAG = timedelta(days=7)
+
+# Banks whose reference is the number of the operation: the API gives one per operation
+# and the CAMT file of the bank writes it as the number of the operation. The bank is
+# found by its BIC, which the Enable Banking catalogue keeps when it renames a bank; an
+# application made with the name and the country alone (a bank that gives no BIC) is
+# found by the name, in lower case.
+OPERATION_NUMBER_BICS = frozenset({"REVOLT21"})
+OPERATION_NUMBER_NAMES = frozenset({"revolut"})
 
 
 class OnlineBankStatementProviderEnablebanking(models.Model):
@@ -264,7 +273,13 @@ class OnlineBankStatementProviderEnablebanking(models.Model):
     def _enablebanking_lines(self, raw_transactions):
         """Statement line values of the booked, non-zero transactions of one answer, each with a key of its own."""
         self.ensure_one()
+        one_number, rule = self._enablebanking_reference_rule()
+        _logger.info(
+            "Pull of journal %(journal)s: the key of a line is %(rule)s",
+            {"journal": self.journal_id.display_name, "rule": rule},
+        )
         twins = Counter()
+        what_a_number_says = {}
         skipped_zero = []
         lines = []
         for transaction in raw_transactions:
@@ -278,10 +293,25 @@ class OnlineBankStatementProviderEnablebanking(models.Model):
                 )
                 continue
             digest = self._enablebanking_digest(transaction)
-            twin = (transaction.get("entry_reference"), digest)
+            reference = self._enablebanking_reference(transaction, one_number)
+            if (
+                one_number
+                and reference
+                and what_a_number_says.setdefault(reference, digest) != digest
+            ):
+                raise ValidationError(
+                    self.env._(
+                        "The bank gave the reference %(reference)s to two different "
+                        "operations in one answer: nothing was taken in.",
+                        reference=reference,
+                    )
+                )
+            twin = (reference, digest)
             twins[twin] += 1
             vals = self._get_transaction_vals(transaction, len(lines) + 1)
-            vals["unique_import_id"] = self._enablebanking_key(transaction, digest, twins[twin])
+            vals["unique_import_id"] = self._enablebanking_key(
+                reference, digest, twins[twin], one_number
+            )
             lines.append(vals)
         if skipped_zero:
             _logger.info(
@@ -291,6 +321,122 @@ class OnlineBankStatementProviderEnablebanking(models.Model):
                 ", ".join(skipped_zero),
             )
         return lines
+
+    def _get_statement_filtered_lines(
+        self,
+        unfiltered_lines,
+        statement_values,
+        statement_date_since,
+        statement_date_until,
+    ):
+        """The lines that are new, and a WARNING for a known line that comes changed."""
+        filtered_lines = super()._get_statement_filtered_lines(
+            unfiltered_lines,
+            statement_values,
+            statement_date_since,
+            statement_date_until,
+        )
+        taken = {id(values) for values in filtered_lines}
+        self._enablebanking_warn_of_known_lines_that_changed(
+            [values for values in unfiltered_lines if id(values) not in taken]
+        )
+        return filtered_lines
+
+    def _enablebanking_warn_of_known_lines_that_changed(self, dropped):
+        """Name each dropped line whose key a line of the books holds, and whose amount
+        or date is not the stored one.
+
+        The key of a line of a bank whose reference is the number of the operation is
+        that number, so a bank that corrects a booked operation in place gives the
+        number with the new amount or date, and the pull drops it as known. The line
+        in the books is kept as it is; the WARNING lets a bookkeeper see the drop. A
+        line dropped because of its date has the key as the bank gave it, which no line
+        holds, and is not named.
+        """
+        keys = [values.get("unique_import_id") for values in dropped]
+        stored = {
+            one.unique_import_id: one
+            for one in self.env["account.bank.statement.line"]
+            .sudo()
+            .search([("unique_import_id", "in", [key for key in keys if key])])
+        }
+        currency = self.journal_id.currency_id or self.journal_id.company_id.currency_id
+        for values in dropped:
+            line = stored.get(values.get("unique_import_id"))
+            if not line:
+                continue
+            date_now = values["date"]
+            date_now = date_now.date() if isinstance(date_now, datetime) else date_now
+            amount_now = float(values["amount"])
+            changed = []
+            if float_compare(
+                amount_now, line.amount, precision_rounding=currency.rounding
+            ):
+                changed.append(f"amount {amount_now} (stored {line.amount})")
+            if fields.Date.to_date(date_now) != line.date:
+                changed.append(f"date {date_now} (stored {line.date})")
+            if changed:
+                _logger.warning(
+                    "Enable Banking %s: the line %s is known, and the bank gives it "
+                    "now with another %s; the line in the books is kept as it is",
+                    self.journal_id.display_name,
+                    line.unique_import_id,
+                    " and another ".join(changed),
+                )
+
+    def _enablebanking_reference_rule(self):
+        """Whether the reference of this provider's bank is the number of the operation,
+        and the words that say which rule made the keys of a pull and how the bank was
+        found.
+
+        The BIC of the application decides when it has one; an application with no BIC
+        is found by the name of the bank.
+        """
+        application = self.enablebanking_application_id
+        bic = (application.bank_bic or "").strip().upper()
+        if bic:
+            if bic in OPERATION_NUMBER_BICS:
+                return (
+                    True,
+                    f"the number of the operation (the bank is found by its BIC {bic})",
+                )
+            return (
+                False,
+                (
+                    f"the reference and what the line says (the BIC {bic} is not of a "
+                    "bank whose reference is the number of the operation)"
+                ),
+            )
+        name = (application.aspsp_name or "").strip().casefold()
+        if name in OPERATION_NUMBER_NAMES:
+            return (
+                True,
+                (
+                    "the number of the operation (the application has no BIC, the bank "
+                    "is found by its name)"
+                ),
+            )
+        return (
+            False,
+            (
+                "the reference and what the line says (the application has no BIC and "
+                "its bank is not named as one whose reference is the number of the "
+                "operation)"
+            ),
+        )
+
+    def _enablebanking_reference_is_the_operation(self):
+        """Whether the bank of this provider is one whose reference is the number of the
+        operation (`_enablebanking_reference_rule`)."""
+        return self._enablebanking_reference_rule()[0]
+
+    @staticmethod
+    def _enablebanking_reference(transaction, one_number):
+        """The reference of a line in the one writing that the counts and the key take:
+        the number of the operation as the file of the bank writes it (lower case, no
+        dashes), or the reference as the bank wrote it."""
+        reference = transaction.get("entry_reference") or ""
+        return reference.replace("-", "").lower() if one_number else reference
 
     @staticmethod
     def _enablebanking_counterparty(transaction):
@@ -321,14 +467,21 @@ class OnlineBankStatementProviderEnablebanking(models.Model):
         return hashlib.sha256(json.dumps(parts, ensure_ascii=False).encode()).hexdigest()[:16]
 
     @staticmethod
-    def _enablebanking_key(transaction, digest, ordinal):
-        """The key a line is known by: the reference of the bank and what the line says, and its number among identical ones.
+    def _enablebanking_key(reference, digest, ordinal, one_number):
+        """The key a line is known by, and its number among identical ones.
 
-        The reference alone is not one: banks repeat it for lines of other days and amounts (the sandbox answer has 126 different
-        in 150 lines), and the base module drops a line whose key it already knows, so a repeated reference would lose lines
-        without a word. What the line says does not change between pulls, so the same line gets the same key in any window.
+        For a bank whose reference is the number of the operation
+        (`OPERATION_NUMBER_BICS`, `OPERATION_NUMBER_NAMES`) the key is that number, the
+        key the file of the bank gives, so a line that comes by the API and by the file
+        is one line.
+        For any other bank it is the reference and what the line says: banks repeat a
+        reference for lines of other days and amounts (the sandbox answer has 126
+        different in 150 lines), and the base module drops a line
+        whose key it already knows, so a repeated reference alone would lose lines
+        without a word. What the line says does not change between pulls, so the same
+        line gets the same key in any window.
         """
-        key = f"{transaction.get('entry_reference') or 'h'}:{digest}"
+        key = reference if one_number and reference else f"{reference or 'h'}:{digest}"
         return key if ordinal == 1 else f"{key}:{ordinal}"
 
     def _get_transaction_vals(self, transaction, sequence):
