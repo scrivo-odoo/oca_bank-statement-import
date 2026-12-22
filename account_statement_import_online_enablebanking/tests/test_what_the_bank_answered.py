@@ -266,6 +266,34 @@ class TestWhatTheBankAnswered(EnableBankingCase):
                 )
                 self.assertEqual(self.application.aspsp_name, "Test ASPSP")
 
+    def test_a_bank_not_found_beside_a_nameless_entry_is_not_told_as_not_listed(self):
+        """The nameless entry may be the bank that is asked for."""
+        other = {
+            "name": "Other Bank",
+            "country": "LV",
+            "bic": "OTHRLV22",
+            "maximum_consent_validity": 86400,
+        }
+        for entry in NAMELESS_ENTRIES:
+            listed = self.with_a_nameless(entry, other)
+            with self.subTest(entry=entry):
+                self.assertRefused(
+                    lambda listed=listed: self.ask_for_a_consent(listed),
+                    "cannot read",
+                    absent=("is not in the list of banks",),
+                )
+
+    def test_a_bic_not_found_beside_a_nameless_entry_is_not_told_as_not_listed(self):
+        other = {"name": "Other Bank", "country": "LV", "bic": "OTHRLV22"}
+        for entry in NAMELESS_ENTRIES:
+            listed = self.with_a_nameless(entry, other)
+            with self.subTest(entry=entry):
+                self.assertRefused(
+                    lambda listed=listed: self.look_up_the_bank(listed),
+                    "cannot read",
+                    absent=("Could not find ASPSP info",),
+                )
+
     # ------------------------------------------------------- the country of a bank is read of the bank a place chooses, and of no other
     def test_a_bank_of_the_list_with_no_usable_country_is_no_reason_to_refuse_the_list_when_a_bank_is_found_by_its_bic(self):
         for country in UNUSABLE_COUNTRIES:
