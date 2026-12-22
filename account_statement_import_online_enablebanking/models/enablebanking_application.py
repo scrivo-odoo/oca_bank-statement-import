@@ -272,6 +272,8 @@ class EnablebankingApplication(models.Model):
                     aspsp_names=", ".join(f"{a.name} ({a.country.code or UNREADABLE})" for a in candidates),
                 )
             )
+        # An entry of this BIC with no name is a second bank of it, whatever its country.
+        self._enablebanking_refuse_nameless([a for a in skipped if a.bic == bic])
         # The bank chosen becomes the application with its country, so its country is read, and a chosen bank that names none is an answer this module cannot read, not a bank with no country.
         country = self._enablebanking_chosen(candidates[0], "GET /aspsps")
         self.aspsp_name = candidates[0].name
@@ -484,7 +486,7 @@ class EnablebankingApplication(models.Model):
 
         The answer is the body (`_enablebanking_body`), or the answer as it is when the caller reads the codes itself (`answer=True`). The list of banks is returned only as `Aspsp` records, whatever `answer` says and
         however its address is written: it is judged by the request as it is prepared and by the address the answer came from.
-        `skipped`, a list of the caller, takes the numbers of the entries of the list of banks that name no bank.
+        `skipped`, a list of the caller, takes the entries of the list of banks that name no bank, as `Aspsp` records.
         """
         self.ensure_one()
         url = f"{self.api_origin}{path}"
@@ -508,51 +510,44 @@ class EnablebankingApplication(models.Model):
         """The banks of the body of an answer of the list as `Aspsp` records. The country of an entry is read here and nowhere else: by its code in capitals, blanks off; what is no code of Odoo is the empty record.
 
         A bank is chosen from this list, so an entry that names no bank is left out with a WARNING and the others stay.
+        It goes to `skipped` as a record with an empty name: the reader that chooses judges what it could have been.
         A list that holds entries and names no bank at all is refused: it is not an empty list.
         """
-        listed = self._enablebanking_named_aspsps(body, skipped)
-        nothing = self.env["res.country"]
-        by_code = {country.code: country for country in nothing.get_all()}
-        banks = []
-        for entry in listed:
-            country, bic = entry.get("country"), entry.get("bic")
-            banks.append(
-                Aspsp(
-                    name=entry["name"],
-                    bic=bic.strip().upper() if isinstance(bic, str) else "",
-                    country=by_code.get(country.strip().upper(), nothing) if isinstance(country, str) else nothing,
-                    maximum_consent_validity=entry.get("maximum_consent_validity"),
-                )
-            )
-        return banks
-
-    def _enablebanking_named_aspsps(self, body, skipped):
-        """The entries of the list that name a bank, as they came."""
         listed = body.get("aspsps")
         if not isinstance(listed, list):
             raise ValidationError(
                 self._enablebanking_unreadable("GET /aspsps", "aspsps")
             )
-        named = []
+        nothing = self.env["res.country"]
+        by_code = {country.code: country for country in nothing.get_all()}
+        banks = []
         for number, entry in enumerate(listed, start=1):
-            if isinstance(entry, dict) and self._enablebanking_of_kind(
-                entry.get("name"), str
-            ):
-                named.append(entry)
-            else:
-                skipped.append(number)
-                _logger.warning(
-                    "Enable Banking GET /aspsps: entry %s of %s names no bank "
-                    "and is left out of the list",
-                    number,
-                    len(listed),
-                )
-        if not named:
-            self._enablebanking_refuse_nameless(listed)
-        return named
+            entry = entry if isinstance(entry, dict) else {}
+            name, bic = entry.get("name"), entry.get("bic")
+            code = entry.get("country")
+            code = code.strip().upper() if isinstance(code, str) else ""
+            bank = Aspsp(
+                name=name if self._enablebanking_of_kind(name, str) else "",
+                bic=bic.strip().upper() if isinstance(bic, str) else "",
+                country=by_code.get(code, nothing),
+                maximum_consent_validity=entry.get("maximum_consent_validity"),
+            )
+            if bank.name:
+                banks.append(bank)
+                continue
+            skipped.append(bank)
+            _logger.warning(
+                "Enable Banking GET /aspsps: entry %s of %s names no bank "
+                "and is left out of the list",
+                number,
+                len(listed),
+            )
+        if not banks:
+            self._enablebanking_refuse_nameless(skipped)
+        return banks
 
     def _enablebanking_refuse_nameless(self, nameless):
-        """A bank not found may be an entry that names none: the answer is unreadable."""
+        """Refuse the answer when one of these entries may be the bank asked for."""
         if nameless:
             raise ValidationError(
                 self._enablebanking_unreadable("GET /aspsps", "aspsps", "name")
