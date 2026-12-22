@@ -234,12 +234,14 @@ class EnablebankingApplication(models.Model):
                 )
             )
 
+        skipped = []
         aspsps = self._enablebanking_call(
             "GET",
             "/aspsps",
             "GET /aspsps",
             base_headers,
             params={"psu_type": self.psu_type, "country": self.company_id.country_code},
+            skipped=skipped,
         )
         # Banks of one group may share a BIC (the FAQ of Enable Banking says so): one match is a choice, none or several
         # are a refusal, and the bank chosen earlier is neither kept nor replaced behind the owner's back.
@@ -250,6 +252,7 @@ class EnablebankingApplication(models.Model):
         located = [a for a in candidates if a.country]
         candidates = located or candidates
         if not candidates:
+            self._enablebanking_refuse_nameless(skipped)
             raise ValidationError(
                 self.env._(
                     "Could not find ASPSP info for the BIC %(bic)s. "
@@ -366,12 +369,14 @@ class EnablebankingApplication(models.Model):
         the consent, the more rarely the owner has to go to the bank to renew it.
         """
         self.ensure_one()
+        skipped = []
         listed = self._enablebanking_call(
             "GET",
             "/aspsps",
             "GET /aspsps",
             headers,
             params={"country": self.aspsp_country.code, "psu_type": self.psu_type},
+            skipped=skipped,
         )
         # A bank is a name and a country together: the application names both, so an entry that gives no usable country cannot be the bank, however it is called. The empty country of an entry and the empty
         # country of an application are not the same country.
@@ -391,6 +396,7 @@ class EnablebankingApplication(models.Model):
             # An entry of this name that names no country is an answer this module cannot read, not a bank that is missing.
             for aspsp in named:
                 self._enablebanking_chosen(aspsp, "GET /aspsps")
+            self._enablebanking_refuse_nameless(skipped)
             raise UserError(
                 self.env._(
                     "The bank %(bank)s is not in the list of banks of Enable Banking for %(country)s: get the ASPSP info again.",
@@ -473,11 +479,12 @@ class EnablebankingApplication(models.Model):
         )
         return session
 
-    def _enablebanking_call(self, method, path, request_name, headers, *, params=None, json=None, timeout=10, send=None, answer=False):
+    def _enablebanking_call(self, method, path, request_name, headers, *, params=None, json=None, timeout=10, send=None, answer=False, skipped=None):
         """The one door of the module to the service: every request is made here (a probe refuses the name `requests` outside this function). `params` and `json` the caller did not give are not sent.
 
         The answer is the body (`_enablebanking_body`), or the answer as it is when the caller reads the codes itself (`answer=True`). The list of banks is returned only as `Aspsp` records, whatever `answer` says and
         however its address is written: it is judged by the request as it is prepared and by the address the answer came from.
+        `skipped`, a list of the caller, takes the numbers of the entries of the list of banks that name no bank.
         """
         self.ensure_one()
         url = f"{self.api_origin}{path}"
@@ -489,7 +496,7 @@ class EnablebankingApplication(models.Model):
         send = send or {"GET": requests.get, "POST": requests.post}[method]
         reply = send(url, headers=headers, timeout=timeout, **sent)
         if self._enablebanking_names_the_list(prepared) or self._enablebanking_names_the_list(getattr(reply, "url", None)):
-            return self._enablebanking_aspsps_in(self._enablebanking_body(reply, request_name))
+            return self._enablebanking_aspsps_in(self._enablebanking_body(reply, request_name), [] if skipped is None else skipped)
         return reply if answer else self._enablebanking_body(reply, request_name)
 
     @staticmethod
@@ -497,13 +504,13 @@ class EnablebankingApplication(models.Model):
         """Whether an address is the one of the list of banks: its path, decoded and without the slashes at the end, ends in `/aspsps`."""
         return isinstance(url, str) and unquote(urlsplit(url).path).rstrip("/").endswith("/aspsps")
 
-    def _enablebanking_aspsps_in(self, body):
+    def _enablebanking_aspsps_in(self, body, skipped):
         """The banks of the body of an answer of the list as `Aspsp` records. The country of an entry is read here and nowhere else: by its code in capitals, blanks off; what is no code of Odoo is the empty record.
 
         A bank is chosen from this list, so an entry that names no bank is left out with a WARNING and the others stay.
         A list that holds entries and names no bank at all is refused: it is not an empty list.
         """
-        listed = self._enablebanking_named_aspsps(body)
+        listed = self._enablebanking_named_aspsps(body, skipped)
         nothing = self.env["res.country"]
         by_code = {country.code: country for country in nothing.get_all()}
         banks = []
@@ -519,7 +526,7 @@ class EnablebankingApplication(models.Model):
             )
         return banks
 
-    def _enablebanking_named_aspsps(self, body):
+    def _enablebanking_named_aspsps(self, body, skipped):
         """The entries of the list that name a bank, as they came."""
         listed = body.get("aspsps")
         if not isinstance(listed, list):
@@ -533,17 +540,23 @@ class EnablebankingApplication(models.Model):
             ):
                 named.append(entry)
             else:
+                skipped.append(number)
                 _logger.warning(
                     "Enable Banking GET /aspsps: entry %s of %s names no bank "
                     "and is left out of the list",
                     number,
                     len(listed),
                 )
-        if listed and not named:
+        if not named:
+            self._enablebanking_refuse_nameless(listed)
+        return named
+
+    def _enablebanking_refuse_nameless(self, nameless):
+        """A bank not found may be an entry that names none: the answer is unreadable."""
+        if nameless:
             raise ValidationError(
                 self._enablebanking_unreadable("GET /aspsps", "aspsps", "name")
             )
-        return named
 
     def _enablebanking_chosen(self, aspsp, request_name):
         """The country of the bank a place chooses: a bank whose country cannot be read is an answer this module cannot read, not a bank with no country."""

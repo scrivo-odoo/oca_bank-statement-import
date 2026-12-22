@@ -1,5 +1,6 @@
 20.0.1.1.1 (2026-12-22)
 An entry of the list of banks that has no usable name is left out with a WARNING in the log and no longer stops the consent, its renewal and the lookup of every other bank. A list that holds entries and names no bank at all is still refused as an answer that cannot be read.
+When the bank that is asked for is not found and such an entry was left out, the answer is refused as one that cannot be read: the entry may be that bank.
 
 20.0.1.1.0 (2026-12-16)
 For a bank whose reference is the number of the operation (Revolut, found by its BIC REVOLT21, or by its name when the application has no BIC) the key of a line is that number as the CAMT file of the bank writes it (lower case, no dashes), so a line that comes by the API and by the file is one line. For every other bank the key is unchanged: the reference and what the line says.
