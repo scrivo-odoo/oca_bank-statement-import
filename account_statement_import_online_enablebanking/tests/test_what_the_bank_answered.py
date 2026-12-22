@@ -294,6 +294,31 @@ class TestWhatTheBankAnswered(EnableBankingCase):
                     absent=("Could not find ASPSP info",),
                 )
 
+    def test_a_bank_is_not_chosen_by_a_bic_that_a_nameless_entry_carries_too(self):
+        """Two banks of one BIC are a choice of the owner, also when one has no name."""
+        estonia = self.env.ref("base.ee")
+        before = {"aspsp_name": "Chosen Before", "aspsp_country": estonia.id}
+        bank = {"name": "Other Bank", "country": "LV", "bic": "BANKLV22"}
+        for country in ["LV", " lv ", "EE", *UNUSABLE_COUNTRIES]:
+            nameless = with_country({"bic": " banklv22 "}, country)
+            for listed in ([nameless, bank], [bank, nameless]):
+                with self.subTest(country=repr(country), first=listed[0]):
+                    self.application.write(before)
+                    self.assertRefused(
+                        lambda listed=listed: self.look_up_the_bank(
+                            answered({"aspsps": listed})
+                        ),
+                        "cannot read",
+                    )
+                    self.assertEqual(self.application.aspsp_name, "Chosen Before")
+                    self.assertEqual(self.application.aspsp_country, estonia)
+
+    def test_a_nameless_entry_of_another_bic_does_not_stop_the_lookup(self):
+        bank = {"name": "Test ASPSP", "country": "LV", "bic": "BANKLV22"}
+        self.application.write({"aspsp_name": "not yet"})
+        self.look_up_the_bank(self.with_a_nameless({"bic": "OTHRLV22"}, bank))
+        self.assertEqual(self.application.aspsp_name, "Test ASPSP")
+
     # ------------------------------------------------------- the country of a bank is read of the bank a place chooses, and of no other
     def test_a_bank_of_the_list_with_no_usable_country_is_no_reason_to_refuse_the_list_when_a_bank_is_found_by_its_bic(self):
         for country in UNUSABLE_COUNTRIES:
