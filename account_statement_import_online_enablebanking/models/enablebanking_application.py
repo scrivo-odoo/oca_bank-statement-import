@@ -19,11 +19,6 @@ _logger = logging.getLogger(__name__)
 TEXTS = "texts"
 NUMBER = "number"
 
-#: What every bank of a list must carry for the places that read it: its name (the reference calls it required; an entry with none could be the bank that is looked for). The BIC is not named: a bank may give none.
-#: The country is not named: one bank with no usable country must not make the whole list unreadable. A place that turns the bank it chose into an application takes its country from the record
-#: (`_enablebanking_chosen`), and the record of a country that is no country of Odoo is empty.
-ASPSP_FIELDS = {"name": str}
-
 #: What is said of the country of a bank in a text when it is no country of Odoo: the text that came is read by nobody.
 UNREADABLE = "?"
 
@@ -503,8 +498,12 @@ class EnablebankingApplication(models.Model):
         return isinstance(url, str) and unquote(urlsplit(url).path).rstrip("/").endswith("/aspsps")
 
     def _enablebanking_aspsps_in(self, body):
-        """The banks of the body of an answer of the list as `Aspsp` records. The country of an entry is read here and nowhere else: by its code in capitals, blanks off; what is no code of Odoo is the empty record."""
-        listed = self._enablebanking_member(body, "aspsps", list, "GET /aspsps", fields=ASPSP_FIELDS)
+        """The banks of the body of an answer of the list as `Aspsp` records. The country of an entry is read here and nowhere else: by its code in capitals, blanks off; what is no code of Odoo is the empty record.
+
+        A bank is chosen from this list, so an entry that names no bank is left out with a WARNING and the others stay.
+        A list that holds entries and names no bank at all is refused: it is not an empty list.
+        """
+        listed = self._enablebanking_named_aspsps(body)
         nothing = self.env["res.country"]
         by_code = {country.code: country for country in nothing.get_all()}
         banks = []
@@ -519,6 +518,32 @@ class EnablebankingApplication(models.Model):
                 )
             )
         return banks
+
+    def _enablebanking_named_aspsps(self, body):
+        """The entries of the list that name a bank, as they came."""
+        listed = body.get("aspsps")
+        if not isinstance(listed, list):
+            raise ValidationError(
+                self._enablebanking_unreadable("GET /aspsps", "aspsps")
+            )
+        named = []
+        for number, entry in enumerate(listed, start=1):
+            if isinstance(entry, dict) and self._enablebanking_of_kind(
+                entry.get("name"), str
+            ):
+                named.append(entry)
+            else:
+                _logger.warning(
+                    "Enable Banking GET /aspsps: entry %s of %s names no bank "
+                    "and is left out of the list",
+                    number,
+                    len(listed),
+                )
+        if listed and not named:
+            raise ValidationError(
+                self._enablebanking_unreadable("GET /aspsps", "aspsps", "name")
+            )
+        return named
 
     def _enablebanking_chosen(self, aspsp, request_name):
         """The country of the bank a place chooses: a bank whose country cannot be read is an answer this module cannot read, not a bank with no country."""

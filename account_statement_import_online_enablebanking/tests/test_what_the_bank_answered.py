@@ -14,6 +14,8 @@ reads is no list the place can read from, and the place must not take the missin
 consent has no end", "the application is not active"). The members a place needs are the ones the API reference calls required
 and that the place really reads; a member the reference allows to be absent (the BIC of a bank, the IBAN, the uid and the name of an
 account, the dates and the reference of a transaction) is no reason to refuse an entry, and the pairs of the tests say so.
+A bank is chosen from the list of banks, so there an entry with no name is left out and
+the others stay; a list that names no bank at all is refused.
 """
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -24,7 +26,10 @@ from odoo.tests import tagged
 
 from .test_enablebanking import OWN_IBAN, EnableBankingCase, account, line, session
 
-APPLICATION_LOG = "odoo.addons.account_statement_import_online_enablebanking.models.enablebanking_application"
+APPLICATION_LOG = (
+    "odoo.addons.account_statement_import_online_enablebanking"
+    ".models.enablebanking_application"
+)
 
 ACCESS = {"valid_until": "2099-01-01T00:00:00.000000Z"}
 """What a session of the API names of its consent: the day it ends (`valid_until` is required by the reference)."""
@@ -33,8 +38,18 @@ NOT_ANSWERS = [{}, {"other": []}, [], "text", None, 3]
 """Bodies of a 200 that are not an object holding the member a place needs."""
 
 ABSENT = object()
-NAMELESS_ENTRIES = [{}, {"name": None}, {"name": ""}, {"name": "   "}, {"name": 3}, None, "Test ASPSP", 3, []]
-"""What an entry of the list may be without naming a bank: an object with no usable name, or no object."""
+NAMELESS_ENTRIES = [
+    {},
+    {"name": None},
+    {"name": ""},
+    {"name": "   "},
+    {"name": 3},
+    None,
+    "Test ASPSP",
+    3,
+    [],
+]
+"""Entries that name no bank: an object with no usable name, or no object."""
 UNUSABLE_COUNTRIES = [ABSENT, None, True, 7, ["LV"], {"code": "LV"}, "", "   "]
 UNKNOWN_CODES = ["ZZ", "XX", "LVA", "L V"]
 """Texts that are the country of a bank to nobody: no `res.country` of Odoo has such a code. The entry gives a country that is a text that is not blank, and the country is still not usable."""
@@ -211,7 +226,7 @@ class TestWhatTheBankAnswered(EnableBankingCase):
         action = self.ask_for_a_consent(answered({"aspsps": [{"name": "Test ASPSP", "country": "LV", "maximum_consent_validity": 86400}]}))
         self.assertEqual(action["url"], "https://bank.test/consent")
 
-    # ------------------------------------------------- an entry that names no bank does not close the other banks of the list
+    # ------------------------- an entry that names no bank does not close the others
     def with_a_nameless(self, entry, bank):
         """The list with the nameless entry before and after the bank."""
         if isinstance(entry, dict):
