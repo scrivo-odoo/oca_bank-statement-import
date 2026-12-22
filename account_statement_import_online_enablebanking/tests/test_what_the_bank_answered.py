@@ -22,7 +22,9 @@ from unittest import mock
 from odoo.exceptions import UserError, ValidationError
 from odoo.tests import tagged
 
-from .test_enablebanking import OWN_IBAN, EnableBankingCase, account, line
+from .test_enablebanking import OWN_IBAN, EnableBankingCase, account, line, session
+
+APPLICATION_LOG = "odoo.addons.account_statement_import_online_enablebanking.models.enablebanking_application"
 
 ACCESS = {"valid_until": "2099-01-01T00:00:00.000000Z"}
 """What a session of the API names of its consent: the day it ends (`valid_until` is required by the reference)."""
@@ -31,6 +33,8 @@ NOT_ANSWERS = [{}, {"other": []}, [], "text", None, 3]
 """Bodies of a 200 that are not an object holding the member a place needs."""
 
 ABSENT = object()
+NAMELESS_ENTRIES = [{}, {"name": None}, {"name": ""}, {"name": "   "}, {"name": 3}, None, "Test ASPSP", 3, []]
+"""What an entry of the list may be without naming a bank: an object with no usable name, or no object."""
 UNUSABLE_COUNTRIES = [ABSENT, None, True, 7, ["LV"], {"code": "LV"}, "", "   "]
 UNKNOWN_CODES = ["ZZ", "XX", "LVA", "L V"]
 """Texts that are the country of a bank to nobody: no `res.country` of Odoo has such a code. The entry gives a country that is a text that is not blank, and the country is still not usable."""
@@ -206,6 +210,46 @@ class TestWhatTheBankAnswered(EnableBankingCase):
         self.assertNotIn("cannot read", str(caught.exception))
         action = self.ask_for_a_consent(answered({"aspsps": [{"name": "Test ASPSP", "country": "LV", "maximum_consent_validity": 86400}]}))
         self.assertEqual(action["url"], "https://bank.test/consent")
+
+    # ------------------------------------------------- an entry that names no bank does not close the other banks of the list
+    def with_a_nameless(self, entry, bank):
+        """The list with the nameless entry before and after the bank."""
+        if isinstance(entry, dict):
+            entry = {"country": "LV", "maximum_consent_validity": 86400, **entry}
+        return answered({"aspsps": [entry, bank, entry]})
+
+    def test_a_nameless_entry_does_not_stop_the_consent_of_another_bank(self):
+        """The first consent and the renewal of one the books hold."""
+        bank = {
+            "name": "Test ASPSP",
+            "country": "LV",
+            "maximum_consent_validity": 15552000,
+        }
+        held = session([account("uid-1")])
+        for kept in (False, held):
+            for entry in NAMELESS_ENTRIES:
+                with self.subTest(entry=entry, renewal=bool(kept)):
+                    self.application.session = kept
+                    listed = self.with_a_nameless(entry, bank)
+                    with self.assertLogs(APPLICATION_LOG, "WARNING") as logged:
+                        action = self.assertTaken(
+                            lambda listed=listed: self.ask_for_a_consent(listed),
+                            f"the list with the entry {entry!r}",
+                        )
+                    self.assertEqual(action["url"], "https://bank.test/consent")
+                    self.assertEqual(len(logged.output), 2)  # one for each entry
+
+    def test_a_nameless_entry_does_not_stop_the_lookup_of_another_bank(self):
+        bank = {"name": "Test ASPSP", "country": "LV", "bic": "BANKLV22"}
+        for entry in NAMELESS_ENTRIES:
+            with self.subTest(entry=entry):
+                self.application.write({"aspsp_name": "not yet"})
+                listed = self.with_a_nameless(entry, bank)
+                self.assertTaken(
+                    lambda listed=listed: self.look_up_the_bank(listed),
+                    f"the list with the entry {entry!r}",
+                )
+                self.assertEqual(self.application.aspsp_name, "Test ASPSP")
 
     # ------------------------------------------------------- the country of a bank is read of the bank a place chooses, and of no other
     def test_a_bank_of_the_list_with_no_usable_country_is_no_reason_to_refuse_the_list_when_a_bank_is_found_by_its_bic(self):
