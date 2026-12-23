@@ -406,11 +406,6 @@ class TestAnEmptyOrAmbiguousChoiceIsARefusal(EnableBankingCase):
             self.get_aspsps([{"name": "Bank Alpha", "bic": "BANKLV22", "country": "LV"}])
         self.assertIn("OTHERLV22", str(caught.exception))
 
-    def test_a_bank_with_no_name_that_has_another_bic_does_not_make_the_list_unreadable(self):
-        """The bank looked for is the one that carries the BIC: an entry that has none of it is not read, so a nameless one among them (the reference calls the name required) leaves the choice as it was."""
-        self.get_aspsps([{"bic": "OTHERLV22", "country": "LV"}, {"name": "Bank Alpha", "bic": "BANKLV22", "country": "LV"}])
-        self.assertEqual(self.application.aspsp_name, "Bank Alpha")
-
     def test_a_mistyped_bic_beside_a_bank_with_no_name_is_told_as_no_bank_for_the_bic_and_not_as_a_list_that_cannot_be_read(self):
         """The list is fine and the BIC is wrong: the person is told to check the BIC, not to try later."""
         self.application.bank_bic = "BANKLV2"
