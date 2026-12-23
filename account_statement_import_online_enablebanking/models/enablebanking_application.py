@@ -252,7 +252,8 @@ class EnablebankingApplication(models.Model):
         located = [a for a in candidates if a.country]
         candidates = located or candidates
         if not candidates:
-            self._enablebanking_refuse_nameless(skipped)
+            # An entry may be the bank asked for when it carries this BIC or none: one with another BIC is no reason to say the list cannot be read when the BIC is mistyped.
+            self._enablebanking_refuse_nameless([a for a in skipped if a.bic in (bic, "")])
             raise ValidationError(
                 self.env._(
                     "Could not find ASPSP info for the BIC %(bic)s. "
